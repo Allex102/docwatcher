@@ -1,93 +1,493 @@
-# DocWatcher
+# Enterprise RAG Platform
 
+## 1. Описание проекта
 
+Разработать Enterprise RAG Platform — корпоративную платформу для загрузки, обработки, индексации и интеллектуального поиска по внутренним документам компании с использованием Large Language Models (LLM).
 
-## Getting started
+Система должна позволять пользователям загружать документы, задавать вопросы на естественном языке и получать ответы, основанные исключительно на информации из загруженной корпоративной базы знаний.
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+Каждый ответ должен содержать ссылки на исходные документы и конкретные страницы или фрагменты, на основании которых был сформирован ответ.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+Проект ориентирован на production-подход: асинхронная обработка, масштабируемость, отказоустойчивость, безопасность, мониторинг, тестирование и поддержка нескольких организаций (multi-tenancy).
 
-## Add your files
+Это не просто чат-бот с подключённой LLM, а полноценная backend-платформа для корпоративного AI-поиска.
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## 2. Основные бизнес-сценарии
 
+1. Пользователь загружает PDF, DOCX или TXT.
+2. Система сохраняет оригинальный документ.
+3. Документ отправляется в очередь на асинхронную обработку.
+4. Worker извлекает текст, очищает его и разбивает на фрагменты (chunks).
+5. Для каждого chunk генерируется embedding.
+6. Embeddings и метаданные сохраняются в векторную базу Qdrant.
+7. Пользователь задаёт вопрос на естественном языке.
+8. Система выполняет поиск релевантных фрагментов.
+9. Результаты проходят дополнительное ранжирование.
+10. LLM формирует ответ на основании найденного контекста.
+11. Пользователь получает ответ с цитатами и ссылками на источники.
+
+Если в документах нет необходимой информации, система должна сообщать об этом, а не придумывать ответ.
+
+## 3. Технологический стек
+
+### Backend
+- Python 3.12+
+- FastAPI
+- Pydantic v2
+- pydantic-settings
+- SQLAlchemy 2.0
+- Alembic
+- asyncpg
+
+### Хранение данных
+- PostgreSQL — основная реляционная БД.
+- Qdrant — векторная база данных для хранения embeddings и выполнения similarity search.
+- MinIO — S3-compatible Object Storage для хранения оригинальных документов.
+
+### Асинхронная обработка
+- RabbitMQ — брокер сообщений.
+- Отдельные Worker-процессы для обработки документов.
+- Redis — кэширование и вспомогательные задачи.
+
+### AI / ML
+- OpenAI API — генерация ответов и embeddings.
+- LangChain — интеграция с LLM и отдельными компонентами RAG, где это оправдано.
+- Cross-Encoder Reranker — дополнительное ранжирование найденных фрагментов.
+- Поддержка возможности замены LLM и embedding providers через абстракции.
+
+Важно: не прятать всю реализацию RAG за LangChain. Основные этапы retrieval pipeline должны быть понятны, контролируемы и тестируемы.
+
+### Тестирование
+- Pytest
+- pytest-asyncio
+- HTTPX
+- Integration tests
+- Unit tests
+
+### Инфраструктура и мониторинг
+- Docker
+- Docker Compose
+- Prometheus
+- Grafana
+- Langfuse
+- Structured logging
+
+## 4. Архитектура приложения
+
+Приложение должно быть разделено на независимые логические слои.
+
+### API Layer
+Отвечает за HTTP-запросы, валидацию входных данных, авторизацию и формирование ответов.
+
+### Service Layer
+Содержит бизнес-логику:
+- DocumentService
+- IngestionService
+- EmbeddingService
+- RetrievalService
+- RAGService
+- ChatService
+
+### Repository Layer
+Отвечает за работу с PostgreSQL и инкапсулирует запросы к базе данных.
+
+### Infrastructure Layer
+Интеграции с внешними системами:
+- PostgreSQL
+- Qdrant
+- RabbitMQ
+- Redis
+- MinIO
+- LLM providers
+
+### Worker Layer
+Отдельные процессы для асинхронной обработки документов.
+
+## 5. Основные функциональные модули
+
+### 5.1. Authentication & Authorization
+
+- Регистрация и аутентификация пользователей.
+- JWT access/refresh tokens.
+- Роли пользователей.
+- Разграничение доступа к документам.
+- Multi-tenancy: данные разных организаций должны быть изолированы.
+
+### 5.2. Document Management
+
+Поддерживаемые форматы:
+- PDF
+- DOCX
+- TXT
+
+Функциональность:
+- Загрузка документов.
+- Получение списка документов.
+- Получение информации о документе.
+- Удаление документов.
+- Получение статуса обработки.
+- Повторная индексация.
+- Контроль версий документов.
+
+Оригинальные файлы хранятся в MinIO, метаданные и статусы — в PostgreSQL.
+
+### 5.3. Document Ingestion Pipeline
+
+Обработка документов должна происходить асинхронно.
+
+Последовательность:
+
+1. Получение документа через API.
+2. Сохранение файла в MinIO.
+3. Создание записи документа в PostgreSQL.
+4. Публикация задачи в RabbitMQ.
+5. Получение задачи Worker-процессом.
+6. Извлечение текста.
+7. Разбиение текста на chunks.
+8. Генерация embeddings.
+9. Сохранение векторов в Qdrant.
+10. Обновление статуса документа.
+
+Статусы обработки:
+- uploaded
+- pending
+- processing
+- chunking
+- embedding
+- indexed
+- failed
+
+Необходимо предусмотреть:
+- Retry с exponential backoff.
+- Dead Letter Queue.
+- Идемпотентность обработки.
+- Обработку частичных ошибок.
+- Возможность повторной индексации.
+- Контроль дублирования задач.
+- Сохранение информации об ошибках.
+- Transactional Outbox для надёжной публикации сообщений.
+
+### 5.4. Chunking
+
+Реализовать механизм разделения документов на фрагменты.
+
+Предусмотреть:
+- Настраиваемый размер chunk.
+- Overlap между chunks.
+- Сохранение метаданных.
+- Сохранение номера страницы.
+- Сохранение позиции фрагмента в исходном документе.
+- Стабильные идентификаторы chunks.
+- Возможность в будущем использовать разные стратегии chunking.
+
+Каждый chunk должен содержать:
+- document_id
+- tenant_id
+- chunk_index
+- content
+- page_number
+- metadata
+- content_hash
+
+### 5.5. Embedding Service
+
+Отдельный сервис для генерации embeddings.
+
+Требования:
+- Абстракция над embedding provider.
+- Возможность замены модели.
+- Batch processing.
+- Retry при временных ошибках API.
+- Обработка rate limits.
+- Контроль размерности embeddings.
+- Кэширование embeddings на основе content hash и версии модели.
+
+### 5.6. Vector Search
+
+Использовать Qdrant.
+
+Реализовать:
+- Сохранение embeddings.
+- Semantic search.
+- Поиск с фильтрацией по tenant_id.
+- Фильтрацию по document_id.
+- Фильтрацию по метаданным.
+- Настройку top_k.
+- Удаление векторов документа.
+- Повторную индексацию.
+
+### 5.7. Advanced Retrieval
+
+Реализовать расширенный retrieval pipeline:
+
+1. Query preprocessing.
+2. Query rewriting.
+3. Semantic search.
+4. Keyword search.
+5. Hybrid search.
+6. Reciprocal Rank Fusion.
+7. Cross-Encoder Reranking.
+8. Context construction.
+
+Все этапы должны быть отдельными компонентами, чтобы их можно было независимо тестировать и заменять.
+
+### 5.8. RAG Service
+
+Основной сервис формирования ответов.
+
+Pipeline:
+
+1. Получить вопрос пользователя.
+2. Проверить права доступа.
+3. Выполнить retrieval.
+4. Получить релевантные chunks.
+5. Выполнить reranking.
+6. Сформировать контекст для LLM.
+7. Передать вопрос и контекст в LLM.
+8. Получить ответ.
+9. Сформировать список источников.
+10. Вернуть ответ пользователю.
+
+Требования:
+- Ответы только на основе предоставленного контекста.
+- Запрет на выдумывание источников.
+- Возможность отказа от ответа при недостаточном контексте.
+- Цитирование исходных документов.
+- Сохранение истории диалогов.
+- Поддержка streaming responses в будущем.
+
+### 5.9. Evaluation
+
+Реализовать механизм оценки качества RAG.
+
+Метрики:
+- Recall@K
+- Precision@K
+- MRR
+- Faithfulness
+- Answer Relevancy
+- Context Precision
+- Context Recall
+
+Использовать RAGAS там, где это оправдано.
+
+Предусмотреть отдельный evaluation dataset с вопросами, эталонными ответами и релевантными источниками.
+
+### 5.10. Observability
+
+Реализовать:
+- Structured logging.
+- Correlation ID.
+- Измерение времени выполнения запросов.
+- Мониторинг Worker.
+- Мониторинг очередей.
+- Метрики LLM API.
+- Token usage.
+- Количество embeddings.
+- Время обработки документов.
+- Langfuse для трассировки LLM и RAG pipeline.
+- Prometheus и Grafana для системных метрик.
+
+## 6. Предполагаемая структура проекта
+
+```text
+enterprise-rag-platform/
+├── app/
+│   ├── api/
+│   │   └── v1/
+│   │       ├── endpoints/
+│   │       └── router.py
+│   ├── core/
+│   │   ├── config.py
+│   │   ├── security.py
+│   │   └── logging.py
+│   ├── db/
+│   │   ├── base.py
+│   │   └── session.py
+│   ├── models/
+│   ├── schemas/
+│   ├── repositories/
+│   ├── services/
+│   │   ├── document/
+│   │   ├── ingestion/
+│   │   ├── embedding/
+│   │   ├── retrieval/
+│   │   └── rag/
+│   ├── infrastructure/
+│   │   ├── storage/
+│   │   ├── vector_store/
+│   │   ├── messaging/
+│   │   ├── cache/
+│   │   └── llm/
+│   ├── workers/
+│   └── main.py
+├── tests/
+│   ├── unit/
+│   ├── integration/
+│   └── e2e/
+├── alembic/
+├── docker/
+├── monitoring/
+├── scripts/
+├── .env.example
+├── .gitignore
+├── docker-compose.yml
+├── Dockerfile
+├── pyproject.toml
+└── README.md
 ```
-cd existing_repo
-git remote add origin https://gitlab.com/mindlesswater/docwatcher.git
-git branch -M main
-git push -uf origin main
-```
 
-## Integrate with your tools
+Структура может корректироваться по мере развития проекта, если это улучшает архитектуру и не приводит к избыточной сложности.
 
-* [Set up project integrations](https://gitlab.com/mindlesswater/docwatcher/-/settings/integrations)
+## 7. Архитектурные требования
 
-## Collaborate with your team
+1. Использовать асинхронный подход там, где он действительно оправдан.
+2. Не смешивать бизнес-логику с HTTP-обработчиками.
+3. Использовать Dependency Injection.
+4. Соблюдать SOLID и DRY без излишнего усложнения.
+5. Не создавать огромные классы и универсальные модули на все случаи жизни.
+6. Использовать type hints.
+7. Предусмотреть корректное управление жизненным циклом подключений.
+8. Все секреты получать из переменных окружения.
+9. Не хранить бинарные документы в PostgreSQL.
+10. Не выполнять тяжёлую обработку документов непосредственно в HTTP-запросах.
+11. Учитывать at-least-once delivery RabbitMQ.
+12. Обеспечить идемпотентность операций индексации.
+13. Предусмотреть изоляцию данных между tenant.
+14. Покрывать ключевую бизнес-логику тестами.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+## 8. API — предварительный список
 
-## Test and Deploy
+### Health
+- GET /health
+- GET /health/ready
 
-Use the built-in continuous integration in GitLab.
+### Authentication
+- POST /api/v1/auth/register
+- POST /api/v1/auth/login
+- POST /api/v1/auth/refresh
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+### Documents
+- POST /api/v1/documents
+- GET /api/v1/documents
+- GET /api/v1/documents/{document_id}
+- DELETE /api/v1/documents/{document_id}
+- POST /api/v1/documents/{document_id}/reindex
 
-***
+### Chat
+- POST /api/v1/chat/completions
+- GET /api/v1/chat/history
 
-# Editing this README
+### Evaluation
+- POST /api/v1/evaluation/run
+- GET /api/v1/evaluation/results
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+## 9. Этапы разработки
 
-## Suggestions for a good README
+Разрабатывать проект последовательно.
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+### Phase 1 — Foundation
+- Инициализация проекта.
+- FastAPI.
+- PostgreSQL.
+- SQLAlchemy.
+- Alembic.
+- Docker Compose.
+- Конфигурация.
+- Health checks.
 
-## Name
-Choose a self-explaining name for your project.
+### Phase 2 — Document Management
+- Модели и миграции.
+- MinIO.
+- Загрузка и хранение файлов.
+- API управления документами.
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+### Phase 3 — Ingestion Pipeline
+- RabbitMQ.
+- Worker.
+- Извлечение текста.
+- Chunking.
+- Статусы обработки.
+- Retry и DLQ.
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+### Phase 4 — Embeddings & Vector Database
+- Embedding provider.
+- Qdrant.
+- Генерация embeddings.
+- Индексация chunks.
+- Идемпотентность.
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+### Phase 5 — Basic RAG
+- Semantic search.
+- Context construction.
+- LLM integration.
+- Генерация ответов.
+- Источники и цитаты.
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+### Phase 6 — Advanced RAG
+- Hybrid search.
+- Query rewriting.
+- Reranking.
+- Metadata filtering.
+- Защита от hallucinations.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+### Phase 7 — Production Features
+- Authentication.
+- Authorization.
+- Multi-tenancy.
+- ACL.
+- Observability.
+- Langfuse.
+- Prometheus.
+- Grafana.
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+### Phase 8 — Evaluation & Release
+- Evaluation dataset.
+- RAG metrics.
+- Unit и integration tests.
+- E2E tests.
+- CI/CD.
+- Документация.
+- Финальная сборка Docker Compose.
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+## 10. Правила разработки
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+Не пытаться реализовать все модули одновременно.
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+На первом этапе необходимо создать только Foundation.
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+После этого двигаться последовательно по Phase 1–8.
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+Для каждого этапа:
+- Сначала определить архитектурное решение.
+- Реализовать минимально необходимый функционал.
+- Добавить тесты.
+- Проверить запуск через Docker Compose.
+- Обновить README.
+- Не оставлять неработающие заглушки, выдавая их за готовый функционал.
 
-## License
-For open source projects, say how it is licensed.
+Если функциональность ещё не реализована, явно обозначать её как TODO.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+Не добавлять зависимости без необходимости.
+
+Не использовать устаревшие API библиотек.
+
+При выборе между простой и чрезмерно сложной архитектурой отдавать предпочтение простому production-ready решению.
+
+## 11. Цель проекта
+
+В результате получить полноценную Enterprise RAG Platform, демонстрирующую навыки Middle Applied AI Engineer:
+
+- Backend engineering.
+- Асинхронная архитектура.
+- Работа с очередями.
+- PostgreSQL и SQL.
+- Vector databases.
+- Embeddings.
+- LLM integration.
+- RAG architecture.
+- Advanced retrieval.
+- Evaluation.
+- Production deployment.
+- Observability.
+- Testing.
