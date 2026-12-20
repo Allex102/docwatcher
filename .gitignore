@@ -1,6 +1,7 @@
 gitignore
 
-/interest_match/.venv/
+/.venv/
+/.env
 
 .idea/
 

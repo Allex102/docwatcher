@@ -1,0 +1,11 @@
+**
+!pyproject.toml
+!uv.lock
+!entrypoint.sh
+!alembic.ini
+!alembic/
+!src/
+!tests/
+**/__pycache__/
+**/*.pyc
+**/.env*
