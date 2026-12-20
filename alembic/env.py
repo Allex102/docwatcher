@@ -1,35 +1,28 @@
-from logging.config import fileConfig
-import sys
 import asyncio
-from sqlalchemy.ext.asyncio import async_engine_from_config
-
-from interest_match.src.domain.models import Base
-from src.config.base import db_settings
-
-from sqlalchemy import pool
+import os
+from logging.config import fileConfig
 from pathlib import Path
 
-from alembic import context
-
 from dotenv import load_dotenv
+from sqlalchemy import URL, pool
+from sqlalchemy.ext.asyncio import async_engine_from_config
 
-project_root = Path(__file__).parent.parent
-sys.path.insert(0, str(project_root))
+from alembic import context
+from docwatcher.models import Base
 
-
-load_dotenv(project_root / ".env")
-
-
-DATABASE_URL = f"postgresql+asyncpg://{db_settings.DB_USER}:{db_settings.DB_PASSWORD}@{db_settings.DB_HOST}:{db_settings.DB_PORT}/{db_settings.DB_NAME}"
-
-# Models
-
-
-print("ALEMBIC TABLES:")
-print(Base.metadata.tables.keys())
-
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 config = context.config
-config.set_main_option("sqlalchemy.url", DATABASE_URL)
+url = URL.create(
+    "postgresql+asyncpg",
+    username=os.environ["DB_USER"],
+    password=os.environ["DB_PASSWORD"],
+    host=os.environ["DB_HOST"],
+    port=int(os.environ["DB_PORT"]),
+    database=os.environ["DB_NAME"],
+)
+config.set_main_option(
+    "sqlalchemy.url", url.render_as_string(hide_password=False).replace("%", "%%")
+)
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
@@ -38,9 +31,7 @@ target_metadata = Base.metadata
 
 
 def include_object(object, name, type_, reflected, compare_to):
-    if type_ == "table" and name.startswith("alembic_"):
-        return False
-    return True
+    return not (type_ == "table" and name.startswith("alembic_"))
 
 
 def run_migrations_offline() -> None:
