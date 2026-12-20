@@ -2,8 +2,8 @@ from argparse import ArgumentParser
 
 import uvicorn
 
-from docwatcher.api import create_app
 from docwatcher.config import Settings
+from docwatcher.main import create_app
 
 
 def main() -> None:

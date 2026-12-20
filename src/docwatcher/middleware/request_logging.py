@@ -10,7 +10,7 @@ from uuid import uuid4
 from fastapi import Request, Response
 from starlette.middleware.base import RequestResponseEndpoint
 
-from docwatcher.errors import AppError, error_response
+from docwatcher.exceptions.base import AppError, error_response
 
 logger = logging.getLogger("docwatcher.requests")
 
@@ -33,7 +33,12 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
         response = await call_next(request)
     except Exception as exc:  # noqa: BLE001 - final HTTP error boundary
         # Keep raw exception text, SQL parameters and request data out of logs.
-        frame = extract_tb(exc.__traceback__, limit=-1)[0]
+        frames = extract_tb(exc.__traceback__, limit=-1)
+
+        if frames:
+            frame = frames[0]
+            location = f"{Path(frame.filename).name}:{frame.lineno}"
+
         location = f"{Path(frame.filename).name}:{frame.lineno}"
         request.state.error_type = type(exc).__name__
         response = error_response(request, 500, AppError.code, AppError.detail)
@@ -41,7 +46,14 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
     response.headers["X-Request-ID"] = request_id
     settings = getattr(request.app.state, "settings", None)
     status = response.status_code
-    level = logging.ERROR if status >= 500 else logging.INFO
+
+    if status >= 500:
+        level = logging.ERROR
+    elif request.url.path in {"/health", "/health/ready"} and status == 200:
+        level = logging.DEBUG
+    else:
+        level = logging.INFO
+
     logger.log(
         level,
         json.dumps(

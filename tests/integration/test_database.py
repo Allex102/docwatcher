@@ -4,9 +4,9 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 
-from docwatcher.api import create_app
 from docwatcher.database import SessionDep
-from docwatcher.errors import AppError
+from docwatcher.exceptions.base import AppError
+from docwatcher.main import create_app
 from docwatcher.models import Tenant
 
 pytestmark = [

@@ -47,3 +47,7 @@ hooks-install:
 
 hooks:
 	uv run --locked pre-commit run --all-files
+
+fix:
+	uv run ruff check . --fix
+	uv run ruff format .

@@ -26,5 +26,4 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
         yield session
 
 
-# Finish the transaction before FastAPI sends a successful response.
 SessionDep = Annotated[AsyncSession, Depends(get_session, scope="function")]

@@ -1,12 +1,11 @@
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import JsonValue
 from starlette.exceptions import HTTPException
 
 
 class AppError(Exception):
-    """Only public, non-sensitive messages belong in a client response."""
-
     status_code = 500
     code = "internal_error"
     detail = "Internal server error"
@@ -22,14 +21,14 @@ def error_response(
     request: Request,
     status: int,
     code: str,
-    detail: str,
+    detail: str | JsonValue,
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status,
         content={
             "code": code,
             "detail": detail,
-            "request_id": request.state.request_id,
+            "request_id": getattr(request.state, "request_id", None),
         },
     )
 

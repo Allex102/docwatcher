@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from docwatcher.api import app
+from docwatcher.main import app
 
 
 @pytest.mark.parametrize("connected", [True, False])

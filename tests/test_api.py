@@ -5,8 +5,8 @@ from uuid import UUID
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from docwatcher.api import create_app
-from docwatcher.request_logging import logger
+from docwatcher.main import create_app
+from docwatcher.middleware.request_logging import logger
 
 
 @pytest.mark.parametrize(
