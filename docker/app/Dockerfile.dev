@@ -3,25 +3,26 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /usr/local/bin/uv
 
 WORKDIR /app
 ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH=/app/src \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    RUFF_CACHE_DIR=/tmp/ruff
 
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=secret,id=ca_certs,target=/etc/ssl/certs/ca-certificates.crt \
     uv sync --system-certs --locked --no-install-project
 
-COPY README.md ./
 COPY src/ src/
-RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=secret,id=ca_certs,target=/etc/ssl/certs/ca-certificates.crt \
-    uv sync --system-certs --locked --no-editable
-
 COPY alembic.ini ./
 COPY alembic/ alembic/
 COPY tests/ tests/
-RUN chmod -R a+rX pyproject.toml alembic.ini alembic src tests
-USER 10001:10001
+RUN useradd --create-home --uid 1000 --shell /bin/bash docwatcher && \
+    chmod -R a+rX pyproject.toml alembic.ini alembic src tests
+COPY --chmod=755 docker/app/entrypoint.sh /usr/local/bin/entrypoint.sh
+
+USER 1000:1000
 EXPOSE 8000
-CMD ["uvicorn", "docwatcher.api:app", "--host", "0.0.0.0", "--port", "8000"]
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["uvicorn", "docwatcher.api:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "/app/src"]

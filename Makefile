@@ -1,26 +1,40 @@
-.PHONY: build up stop down
+.PHONY: build up stop down logs migrate makemigration test lint format shell db
+
+export LOCAL_UID ?= $(shell id -u)
+export LOCAL_GID ?= $(shell id -g)
 
 build:
 	docker compose up --build
+
 up:
 	docker compose up --no-build --wait
+
 stop:
 	docker compose stop
+
 down:
 	docker compose down
+
 logs:
 	docker compose logs -f
+
 migrate:
-	docker compose exec backend uv run alembic upgrade head
+	docker compose exec backend alembic upgrade head
+
 makemigration:
-	docker compose exec backend uv run alembic revision --autogenerate
+	docker compose exec backend alembic revision --autogenerate
+
 test:
-	docker compose exec backend uv run pytest
+	docker compose exec backend pytest -p no:cacheprovider
+
 lint:
-	docker compose exec backend uv run ruff check .
+	docker compose exec backend ruff check src tests alembic/env.py
+
 format:
-	docker compose exec backend uv run ruff format .
+	docker compose exec backend ruff format src tests alembic/env.py
+
 shell:
 	docker compose exec backend bash
+
 db:
-	docker compose exec postgres psql -U postgres
+	docker compose exec postgres sh -c 'exec psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
