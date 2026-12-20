@@ -49,5 +49,6 @@ hooks:
 	uv run --locked pre-commit run --all-files
 
 fix:
-	uv run ruff check . --fix
-	uv run ruff format .
+	uv run --locked ruff check . --fix
+	uv run --locked black --line-length 100 .
+	uv run --locked mypy .
