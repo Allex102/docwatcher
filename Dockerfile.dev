@@ -20,7 +20,7 @@ COPY alembic/ alembic/
 COPY tests/ tests/
 RUN useradd --create-home --uid 1000 --shell /bin/bash docwatcher && \
     chmod -R a+rX pyproject.toml alembic.ini alembic src tests
-COPY --chmod=755 docker/app/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
 
 USER 1000:1000
 EXPOSE 8000

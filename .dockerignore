@@ -1,7 +1,7 @@
 **
 !pyproject.toml
 !uv.lock
-!docker/app/entrypoint.sh
+!entrypoint.sh
 !alembic.ini
 !alembic/
 !src/
