@@ -14,7 +14,7 @@ curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/health/ready
 ```
 
-Compose запускает два сервиса. После проверки готовности `postgres` (PostgreSQL 16) в контейнере `backend` выполняется `docker/app/entrypoint.sh`. Скрипт проверяет подключение к БД, применяет `alembic upgrade head` и запускает Uvicorn. При ошибке миграции запуск прерывается. Подробности доступны через `docker compose logs backend postgres`.
+Compose запускает два сервиса. После проверки готовности `postgres` (PostgreSQL 16) в контейнере `backend` выполняется `entrypoint.sh`. Скрипт проверяет подключение к БД, применяет `alembic upgrade head` и запускает Uvicorn. При ошибке миграции запуск прерывается. Подробности доступны через `docker compose logs backend postgres`.
 
 - Swagger UI доступен по адресу `http://127.0.0.1:8000/docs`. Проверка `/health` показывает состояние API, а `/health/ready` возвращает HTTP 503 при потере связи с БД.
 - Порты привязаны к `127.0.0.1`. В новом `env.example` заданы `API_PORT=8000` и `DB_PORT=5433`. Внутри сети Compose база доступна по адресу `postgres:5432`.
@@ -34,6 +34,16 @@ Compose запускает два сервиса. После проверки г
 | `make migrate` | Применяет новые миграции без перезапуска приложения. |
 | `make test`, `make lint`, `make format` | Запускают тесты, проверку и форматирование в работающем `backend`. |
 | `make shell`, `make db` | Открывают Bash в `backend` или psql в `postgres`. |
+
+## Проверки перед коммитом
+
+Для каждого нового клона один раз выполните `make hooks-install` из корня проекта. Понадобятся Git, uv и Make. Команда установит хук в локальный `.git`. Все проверки выполняются на хосте с версиями из `uv.lock`. Docker и запущенная база не нужны.
+
+- Ruff проверяет код и форматирование Python-файлов, добавленных в индекс Git. Для форматирования ревизий в `alembic/versions/` используется Black с длиной строки 100, как в Alembic.
+- mypy проверяет `src`, `tests` и `alembic/env.py`, а pytest запускает весь набор тестов при каждом коммите.
+- `make hooks` запускает проверки по всему репозиторию вручную.
+
+При ошибке коммит прерывается. Хуки не исправляют файлы автоматически. Для форматирования используйте `uv run --locked ruff format src tests alembic/env.py` или `uv run --locked black -l 100 alembic/versions` для миграций. Проверьте изменения, добавьте исправленные файлы через `git add` и повторите коммит.
 
 ## Проверка моделей БД без Docker
 
@@ -368,10 +378,8 @@ enterprise-rag-platform/
 │   ├── integration/
 │   └── e2e/
 ├── alembic/
-├── docker/
-│   └── app/
-│       ├── Dockerfile.dev
-│       └── entrypoint.sh
+├── Dockerfile.dev
+├── entrypoint.sh
 ├── monitoring/
 ├── scripts/
 ├── env.example

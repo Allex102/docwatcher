@@ -1,4 +1,4 @@
-.PHONY: build up stop down logs migrate makemigration test lint format shell db
+.PHONY: build up stop down logs migrate makemigration test lint format shell db hooks-install hooks
 
 export LOCAL_UID ?= $(shell id -u)
 export LOCAL_GID ?= $(shell id -g)
@@ -38,3 +38,9 @@ shell:
 
 db:
 	docker compose exec postgres sh -c 'exec psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
+
+hooks-install:
+	uv run --locked pre-commit install
+
+hooks:
+	uv run --locked pre-commit run --all-files
