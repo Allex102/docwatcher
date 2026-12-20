@@ -17,6 +17,16 @@ class DatabaseSettings(BaseModel):
     name: NonEmpty
 
 
+class MinioSettings(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True, frozen=True)
+
+    endpoint: NonEmpty
+    access_key: SecretStr = Field(min_length=3)
+    secret_key: SecretStr = Field(min_length=8)
+    bucket: NonEmpty = "documents"
+    secure: bool = True
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -29,6 +39,7 @@ class Settings(BaseSettings):
     )
 
     db: DatabaseSettings
+    minio: MinioSettings | None = None
     app_env: Literal["development", "testing", "production"] = "development"
     api_port: Port = 8000
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"

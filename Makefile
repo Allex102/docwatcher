@@ -28,7 +28,7 @@ test:
 	docker compose exec backend pytest -p no:cacheprovider
 
 test-integration:
-	docker compose exec -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 backend pytest -p no:cacheprovider -m postgres
+	docker compose exec -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 -e RUN_STORAGE_TESTS=1 backend pytest -p no:cacheprovider -m postgres
 
 lint:
 	docker compose exec backend ruff check src tests alembic/env.py

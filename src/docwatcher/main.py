@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 
+from docwatcher.api.documents import router as documents_router
 from docwatcher.api.health import router as health_router
 from docwatcher.config import Settings
 from docwatcher.exceptions.base import register_error_handlers
@@ -17,6 +18,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(app)
 
     app.include_router(health_router)
+    app.include_router(documents_router)
 
     return app
 

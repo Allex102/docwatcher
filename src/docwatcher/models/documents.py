@@ -25,6 +25,7 @@ class Document(Record, Base):
     tenant_id: Mapped[UUID]
     owner_id: Mapped[UUID]
     title: Mapped[str]
+    deleting: Mapped[bool] = mapped_column(server_default="false")
 
 
 class DocumentVersion(Record, Base):
@@ -45,3 +46,4 @@ class DocumentVersion(Record, Base):
     object_key: Mapped[str] = mapped_column(unique=True)
     size_bytes: Mapped[int] = mapped_column(BigInteger)
     content_hash: Mapped[str]
+    status: Mapped[str] = mapped_column(server_default="uploaded")

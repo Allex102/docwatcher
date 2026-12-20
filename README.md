@@ -2,7 +2,7 @@
 
 ## Локальный запуск через Docker Compose
 
-Нужны Docker Engine с BuildKit и Docker Compose v2 с поддержкой `--wait`. Выполните команды из корня проекта. Если `.env` уже есть, команда копирования сохранит его. Проверьте `DB_USER`, `DB_PASSWORD` и `DB_NAME` для локальной базы.
+Нужны Docker Engine с BuildKit и Docker Compose v2 с поддержкой `--wait`. Выполните команды из корня проекта. Если `.env` уже есть, команда копирования сохранит его. Добавьте отсутствующие `MINIO_*` из `env.example`. Проверьте `DB_USER`, `DB_PASSWORD` и `DB_NAME` для локальной базы.
 
 При переходе с прежних сервисов `db`, `api` и `migrate` один раз выполните `docker compose down --remove-orphans` перед запуском. Команда удалит старые контейнеры проекта и сохранит именованный том `postgres_data`. Чтобы подключить существующую базу, сохраните имя Compose-проекта и прежние учётные данные PostgreSQL.
 
@@ -14,7 +14,7 @@ curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/health/ready
 ```
 
-Compose запускает два сервиса. После проверки готовности `postgres` (PostgreSQL 16) в контейнере `backend` выполняется `entrypoint.sh`. Скрипт проверяет подключение к БД, применяет `alembic upgrade head` и запускает Uvicorn. При ошибке миграции запуск прерывается. Подробности доступны через `docker compose logs backend postgres`.
+Compose запускает три сервиса. После проверки готовности `minio` и `postgres` (PostgreSQL 16) в контейнере `backend` выполняется `entrypoint.sh`. Скрипт проверяет подключение к БД, применяет `alembic upgrade head` и запускает Uvicorn. При ошибке миграции запуск прерывается. Подробности доступны через `docker compose logs backend postgres`.
 
 - Swagger UI доступен по адресу `http://127.0.0.1:8000/docs`. Проверка `/health` показывает состояние API, а `/health/ready` возвращает HTTP 503 при потере связи с БД.
 - Порты привязаны к `127.0.0.1`. В новом `env.example` заданы `API_PORT=8000` и `DB_PORT=5433`. Внутри сети Compose база доступна по адресу `postgres:5432`.
@@ -28,27 +28,27 @@ Compose запускает два сервиса. После проверки г
 | `make build` | Собирает образ и запускает проект с выводом логов в терминал. |
 | `make up` | Запускает готовые образы в фоне без пересборки и ждёт готовности API. |
 | `make stop` | Останавливает контейнеры. |
-| `make down` | Удаляет контейнеры и сеть проекта, сохраняя образы и том PostgreSQL. |
-| `make logs` | Показывает логи обоих сервисов. |
+| `make down` | Удаляет контейнеры и сеть проекта, сохраняя образы и тома PostgreSQL и MinIO. |
+| `make logs` | Показывает логи сервисов. |
 | `make makemigration` | Создаёт ревизию Alembic в локальном каталоге миграций. Проверьте её перед применением. |
 | `make migrate` | Применяет новые миграции без перезапуска приложения. |
 | `make test`, `make lint`, `make format` | Запускают тесты, проверку и форматирование в работающем `backend`. |
-| `make test-integration` | Проверяет транзакции и доступность PostgreSQL в запущенном проекте. |
+| `make test-integration` | Проверяет PostgreSQL и загрузку, версии и удаление в MinIO на временных данных. |
 | `make shell`, `make db` | Открывают Bash в `backend` или psql в `postgres`. |
 
 ## Конфигурация и запуск API на хосте
 
-Из корня проекта можно запустить только PostgreSQL в Docker, а API — через uv и Python 3.12+. Остановите контейнер `backend`, если он занимает тот же порт.
+Из корня проекта можно запустить PostgreSQL и MinIO в Docker, а API — через uv и Python 3.12+. Остановите контейнер `backend`, если он занимает тот же порт.
 
 ```bash
 cp -n env.example .env
-docker compose up --wait postgres
+docker compose up --wait postgres minio
 uv sync --locked
 uv run --locked alembic upgrade head
 uv run --locked docwatcher
 ```
 
-Команда `docwatcher` слушает `127.0.0.1`. Адрес можно изменить параметром `--host`. Вне Compose миграции применяются отдельной командой. Для полностью локального запуска укажите в `.env` подключение к собственному PostgreSQL и пропустите шаг с Docker.
+Команда `docwatcher` слушает `127.0.0.1`. Адрес можно изменить параметром `--host`. Вне Compose миграции применяются отдельной командой. Для полностью локального запуска укажите в `.env` подключение к собственным PostgreSQL и MinIO и пропустите шаг с Docker.
 
 Pydantic Settings читает `.env` из текущего каталога. Переменные процесса имеют приоритет. API, Alembic и скрипт запуска используют одну конфигурацию.
 
@@ -69,6 +69,44 @@ Pydantic Settings читает `.env` из текущего каталога. П
 
 Для работы с БД в обработчиках используйте `SessionDep` из `docwatcher.database`. Зависимость открывает асинхронную сессию, фиксирует транзакцию до отправки успешного ответа, при исключении откатывает изменения и закрывает сессию. При остановке приложения освобождается пул соединений.
 
+## Phase 2 — локальная работа с документами
+
+При обновлении добавьте в существующий `.env` блок `MINIO_*` из `env.example` и смените тестовый ключ. Пересоберите backend. Compose хранит оригиналы в томе `minio_data`, S3 API доступен на `127.0.0.1:9000`. Для запуска Python на хосте задайте `MINIO_ENDPOINT` в формате `host:port`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET` и `MINIO_SECURE` (TLS). При первой записи клиент создаёт бакет. В локальном Compose используются учётные данные администратора MinIO.
+
+До внедрения JWT запросы в development и testing используют заголовки `X-Tenant-ID` и `X-User-ID`. Сервер проверяет членство и ограничивает выборку владельцем в указанной организации. Заголовки можно подменить, поэтому используйте только локальные тестовые данные и не публикуйте API в сети. В production доступ к документам закрыт.
+
+Для пробы выполните в Bash из корня проекта после запуска Compose. Команды создают новую тестовую организацию и пользователя без пароля для входа.
+
+```bash
+read -r tenant user < <(docker compose exec -T postgres sh -c 'psql -At -F " " -U "$POSTGRES_USER" -d "$POSTGRES_DB" -q' <<'SQL'
+WITH t AS (
+  INSERT INTO tenants (id, name) VALUES (gen_random_uuid(), 'Demo') RETURNING id
+), u AS (
+  INSERT INTO users (id, email, password_hash)
+  VALUES (gen_random_uuid(), gen_random_uuid()::text || '@example.org', '!') RETURNING id
+)
+INSERT INTO memberships (tenant_id, user_id, role)
+SELECT t.id, u.id, 'owner' FROM t, u RETURNING tenant_id, user_id;
+SQL
+)
+headers=(-H "X-Tenant-ID: $tenant" -H "X-User-ID: $user")
+url=http://127.0.0.1:8000/api/v1/documents
+printf 'Пример текста' | curl -fsS "${headers[@]}" -F 'file=@-;filename=example.txt' "$url"
+curl -fsS "${headers[@]}" "$url?limit=20&offset=0"
+```
+
+Сохраните `document_id` из ответа загрузки. Лимит файла 20 МиБ проверяется после разбора multipart. Для TXT проверяется UTF-8, для PDF сигнатура, для DOCX наличие основных частей архива. Полный разбор содержимого относится к Phase 3.
+
+| Метод и путь относительно `/api/v1/documents` | Результат |
+|---|---|
+| `POST` | Первая версия, SHA-256 и статус `uploaded`. Поле формы `file`. |
+| `POST /{document_id}/versions` | Следующая версия из поля `file`. |
+| `GET` | Список от новых к старым, параметры `limit` (1–100) и `offset`. |
+| `GET /{document_id}` | Карточка со статусами всех версий, начиная с последней. |
+| `DELETE /{document_id}` | Скрывает документ и удаляет оригиналы и записи. После 503 повторите DELETE с тем же ID. |
+
+Запись в S3 и COMMIT PostgreSQL выполняются отдельно. При ошибке загрузки сервис проверяет наличие версии в БД перед очисткой объекта. При аварийном завершении процесса или недоступности БД возможны оставшиеся файлы. Автоматическая сверка хранилища пока отсутствует.
+
 ## Проверки перед коммитом
 
 Для каждого нового клона один раз выполните `make hooks-install` из корня проекта. Понадобятся Git, uv и Make. Команда установит хук в локальный `.git`. Все проверки выполняются на хосте с версиями из `uv.lock`. Docker и запущенная база не нужны.
@@ -83,11 +121,11 @@ Pydantic Settings читает `.env` из текущего каталога. П
 
 После запуска Compose выполните `docker compose exec backend alembic check` и `make test-integration`. Тесты используют временную таблицу для проверки фиксации и отката транзакций, включая ошибку на этапе COMMIT. Также проверяются недоступность БД и закрытие соединения при остановке приложения. Пользовательские записи остаются без изменений.
 
-Для проверки с хоста укажите в `.env` отдельную базу PostgreSQL с применёнными миграциями и выполните команды ниже. Первая проверяет соответствие схемы ORM-моделям, вторая запускает все тесты, включая PostgreSQL.
+Для проверки с хоста укажите в `.env` тестовый MinIO и отдельную базу PostgreSQL с применёнными миграциями и выполните команды ниже. Первая проверяет соответствие схемы ORM-моделям, вторая запускает все тесты, включая PostgreSQL.
 
 ```bash
 uv run --locked alembic check
-APP_ENV=testing RUN_POSTGRES_TESTS=1 uv run --locked pytest -q
+APP_ENV=testing RUN_POSTGRES_TESTS=1 RUN_STORAGE_TESTS=1 uv run --locked pytest -q
 ```
 
 ## 1. Описание проекта
@@ -462,10 +500,11 @@ enterprise-rag-platform/
 
 ### Documents
 - POST /api/v1/documents
+- POST /api/v1/documents/{document_id}/versions
 - GET /api/v1/documents
 - GET /api/v1/documents/{document_id}
 - DELETE /api/v1/documents/{document_id}
-- POST /api/v1/documents/{document_id}/reindex
+- POST /api/v1/documents/{document_id}/reindex (после подключения индексации)
 
 ### Chat
 - POST /api/v1/chat/completions

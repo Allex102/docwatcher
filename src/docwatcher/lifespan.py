@@ -10,6 +10,7 @@ from starlette.types import StatelessLifespan
 
 from docwatcher.config import Settings
 from docwatcher.database import database_url
+from docwatcher.documents.storage import DocumentStorage
 from docwatcher.middleware.request_logging import configure_logging
 
 
@@ -28,12 +29,21 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
             stack.push_async_callback(engine.dispose)
             factory = async_sessionmaker(engine, expire_on_commit=False)
 
+            storage = DocumentStorage(config.minio) if config.minio else None
+            if storage:
+                stack.callback(storage.close)
+            app.state.storage = storage
             app.state.settings = config
             app.state.engine = engine
             app.state.session_factory = factory
             try:
                 yield
             finally:
-                del app.state.session_factory, app.state.engine, app.state.settings
+                del (
+                    app.state.storage,
+                    app.state.session_factory,
+                    app.state.engine,
+                    app.state.settings,
+                )
 
     return lifespan
