@@ -4,7 +4,9 @@ import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.exc import IntegrityError
 
-from docwatcher.models import Base, Document, DocumentVersion, Membership, Tenant, User
+from docwatcher.models import Base
+from docwatcher.models.documents import Document, DocumentVersion
+from docwatcher.models.users import Membership, Tenant, User
 
 
 @pytest.mark.parametrize("invalid", ["owner", "tenant", "duplicate", "zero"])
