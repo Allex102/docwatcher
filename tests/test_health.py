@@ -23,3 +23,9 @@ async def test_health_checks(monkeypatch, connected):
         response = await client.get("/health/ready")
         assert response.status_code == (200 if connected else 503)
         connection.execute.assert_awaited_once()
+        if not connected:
+            assert response.json() == {
+                "code": "database_unavailable",
+                "detail": "Database unavailable",
+                "request_id": response.headers["X-Request-ID"],
+            }

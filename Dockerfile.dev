@@ -25,4 +25,4 @@ COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
 USER 1000:1000
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-CMD ["uvicorn", "docwatcher.api:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "/app/src"]
+CMD ["uvicorn", "docwatcher.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--reload", "--reload-dir", "/app/src"]

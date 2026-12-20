@@ -1,7 +1,7 @@
 [project]
 name = "docwatcher"
 version = "0.1.0"
-description = "Add your description here"
+description = "DocWatcher document search API"
 readme = "README.md"
 authors = [
     { name = "Aslan B.", email = "mindlesswater@gmail.com" }
@@ -36,12 +36,14 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["postgres: integration tests against a migrated PostgreSQL database"]
 
 [tool.uv]
 package = true
 
 [project.scripts]
-docwatcher = "docwatcher:main"
+docwatcher = "docwatcher.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
@@ -50,3 +52,6 @@ build-backend = "uv_build"
 [tool.ruff.lint.per-file-ignores]
 # Alembic generates timestamped filenames, imports and revision annotations.
 "alembic/versions/**" = ["N999", "I001", "UP007", "UP035"]
+
+[tool.mypy]
+plugins = ["pydantic.mypy"]

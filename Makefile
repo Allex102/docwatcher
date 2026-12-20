@@ -1,4 +1,4 @@
-.PHONY: build up stop down logs migrate makemigration test lint format shell db hooks-install hooks
+.PHONY: build up stop down logs migrate makemigration test test-integration lint format shell db hooks-install hooks
 
 export LOCAL_UID ?= $(shell id -u)
 export LOCAL_GID ?= $(shell id -g)
@@ -26,6 +26,9 @@ makemigration:
 
 test:
 	docker compose exec backend pytest -p no:cacheprovider
+
+test-integration:
+	docker compose exec -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 backend pytest -p no:cacheprovider -m postgres
 
 lint:
 	docker compose exec backend ruff check src tests alembic/env.py

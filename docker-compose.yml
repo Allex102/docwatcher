@@ -25,6 +25,8 @@ services:
         condition: service_healthy
     environment:
       DB_HOST: postgres
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       DB_PORT: "5432"
       DB_NAME: ${DB_NAME}
       DB_USER: ${DB_USER}
