@@ -32,9 +32,7 @@ class DocumentVersion(Record, Base):
 
     __tablename__ = "document_versions"
     __table_args__ = (
-        ForeignKeyConstraint(
-            ["tenant_id", "document_id"], ["documents.tenant_id", "documents.id"]
-        ),
+        ForeignKeyConstraint(["tenant_id", "document_id"], ["documents.tenant_id", "documents.id"]),
         UniqueConstraint("tenant_id", "document_id", "version"),
         CheckConstraint("version > 0", name="positive_version"),
         CheckConstraint("size_bytes >= 0", name="nonnegative_size"),

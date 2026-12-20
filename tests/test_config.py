@@ -55,9 +55,7 @@ def test_settings_precedence_and_secret_masking(
         ("LOG_LEVEL", "verbose"),
     ],
 )
-def test_invalid_settings(
-    name: str, value: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_invalid_settings(name: str, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(name, value)
     with pytest.raises(ValidationError) as error:
         Settings()

@@ -5,11 +5,10 @@ from fastapi import Depends, Request
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from docwatcher.config import DatabaseSettings, Settings
+from docwatcher.config import DatabaseSettings
 
 
-def database_url(db: DatabaseSettings | None = None) -> URL:
-    db = db or Settings().db
+def database_url(db: DatabaseSettings) -> URL:
     return URL.create(
         "postgresql+asyncpg",
         username=db.user,

@@ -1,23 +1,27 @@
+import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from docwatcher.main import app
+from docwatcher.main import create_app
+from docwatcher.middleware.request_logging import logger
 
 
 @pytest.mark.parametrize("connected", [True, False])
-async def test_health_checks(monkeypatch, connected):
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
+async def test_health_checks(connected: bool, level: int, caplog: pytest.LogCaptureFixture) -> None:
+    app = create_app()
+    caplog.set_level(level, logger=logger.name)
     engine = MagicMock()
     connection = AsyncMock()
     engine.connect.return_value.__aenter__.return_value = connection
     if not connected:
         connection.execute.side_effect = ConnectionError("connection refused")
-    monkeypatch.setattr(app.state, "engine", engine, raising=False)
+    app.state.engine = engine
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         assert (await client.get("/health")).status_code == 200
         engine.connect.assert_not_called()
         response = await client.get("/health/ready")
@@ -29,3 +33,14 @@ async def test_health_checks(monkeypatch, connected):
                 "detail": "Database unavailable",
                 "request_id": response.headers["X-Request-ID"],
             }
+
+    records = [r for r in caplog.records if r.name == logger.name]
+    expected = []
+    if level == logging.DEBUG:
+        expected.append(("/health", logging.DEBUG))
+        if connected:
+            expected.append(("/health/ready", logging.DEBUG))
+    if not connected:
+        expected.append(("/health/ready", logging.ERROR))
+    assert [(json.loads(r.getMessage())["route"], r.levelno) for r in records] == expected
+    assert all("connection refused" not in r.getMessage() for r in records)

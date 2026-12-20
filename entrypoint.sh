@@ -8,11 +8,12 @@ import asyncio
 
 import asyncpg
 
+from docwatcher.config import Settings
 from docwatcher.database import database_url
 
 
 async def wait_for_postgres():
-    params = database_url().translate_connect_args(username="user")
+    params = database_url(Settings().db).translate_connect_args(username="user")
     async with asyncio.timeout(30):
         while True:
             try:

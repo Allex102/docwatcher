@@ -1,6 +1,8 @@
 import json
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
@@ -15,11 +17,23 @@ from docwatcher.exceptions.base import AppError, error_response
 logger = logging.getLogger("docwatcher.requests")
 
 
-def configure_logging(level: str) -> None:
+@contextmanager
+def configure_logging(level: str) -> Iterator[None]:
+    previous_level, propagate = logger.level, logger.propagate
+    handler = None
     if not logger.handlers:
-        logger.addHandler(logging.StreamHandler())
+        handler = logging.StreamHandler()
+        logger.addHandler(handler)
     logger.propagate = False
     logger.setLevel(level)
+    try:
+        yield
+    finally:
+        logger.setLevel(previous_level)
+        logger.propagate = propagate
+        if handler is not None:
+            logger.removeHandler(handler)
+            handler.close()
 
 
 async def log_request(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -27,33 +41,38 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
     if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", request_id):
         request_id = uuid4().hex
     request.state.request_id = request_id
-    location = None
+    diagnostics: dict[str, object] = {}
     start = perf_counter()
     try:
         response = await call_next(request)
     except Exception as exc:  # noqa: BLE001 - final HTTP error boundary
-        # Keep raw exception text, SQL parameters and request data out of logs.
-        frames = extract_tb(exc.__traceback__, limit=-1)
-
+        # Do not log exception messages, source lines or local variables.
+        frames = extract_tb(exc.__traceback__, limit=-8)
         if frames:
-            frame = frames[0]
-            location = f"{Path(frame.filename).name}:{frame.lineno}"
-
-        location = f"{Path(frame.filename).name}:{frame.lineno}"
+            diagnostics["error_location"] = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}"
+            diagnostics["stack"] = [
+                f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}" for frame in frames
+            ]
+        if exc.__cause__ is not None:
+            diagnostics["cause_type"] = type(exc.__cause__).__name__
         request.state.error_type = type(exc).__name__
         response = error_response(request, 500, AppError.code, AppError.detail)
 
     response.headers["X-Request-ID"] = request_id
-    settings = getattr(request.app.state, "settings", None)
     status = response.status_code
 
+    route = getattr(request.scope.get("route"), "path", None)
     if status >= 500:
         level = logging.ERROR
-    elif request.url.path in {"/health", "/health/ready"} and status == 200:
+    elif route in {"/health", "/health/ready"} and 200 <= status < 300:
         level = logging.DEBUG
     else:
         level = logging.INFO
 
+    if not logger.isEnabledFor(level):
+        return response
+
+    settings = getattr(request.app.state, "settings", None)
     logger.log(
         level,
         json.dumps(
@@ -64,11 +83,11 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
                 "level": logging.getLevelName(level),
                 "request_id": request_id,
                 "method": request.method,
-                "route": getattr(request.scope.get("route"), "path", None),
+                "route": route,
                 "status": status,
                 "duration_ms": round((perf_counter() - start) * 1000, 3),
                 "error_type": getattr(request.state, "error_type", None),
-                "error_location": location,
+                **diagnostics,
             }
         ),
     )
