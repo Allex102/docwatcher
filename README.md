@@ -1,6 +1,26 @@
 # Enterprise RAG Platform
 
-## Проверка моделей БД
+## Локальный запуск через Docker Compose
+
+Нужны Docker Engine с BuildKit и Docker Compose v2 с поддержкой `--wait`. Из корня репозитория выполните команды ниже. Если `.env` уже есть, команда копирования сохранит его. Убедитесь, что в нём заданы `DB_USER`, `DB_PASSWORD` и `DB_NAME` для локальной разработки.
+
+```bash
+cp -n env.example .env
+docker compose up --build --wait
+docker compose ps -a
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/health/ready
+```
+
+Compose запускает PostgreSQL 16, ждёт готовности БД и применяет миграции Alembic. Статус `Exited (0)` для `migrate` означает успех. Затем стартует FastAPI. Сейчас доступны проверки состояния и Swagger UI по адресу `http://127.0.0.1:8000/docs`. Для этого этапа не нужны GPU, веса моделей или локальная установка Python.
+
+- `/health` проверяет работу API. `/health/ready` выполняет запрос к БД и при потере соединения возвращает HTTP 503.
+- Порты опубликованы только на `127.0.0.1`. Если они заняты, измените `API_PORT` или `DB_PORT` в `.env` и подставьте новый порт в команды. Между контейнерами используется адрес `db:5432`.
+- Для проверки схемы выполните `docker compose exec api alembic check`, для тестов — `docker compose exec api pytest -q -p no:cacheprovider`.
+- Логи доступны через `docker compose logs db migrate api`. После изменений кода повторите `docker compose up --build --wait`.
+- `docker compose down` останавливает проект и сохраняет том базы. PostgreSQL использует значения имени базы, пользователя и пароля для инициализации только при первом запуске с пустым томом.
+
+## Проверка моделей БД без Docker
 
 Установите зависимости командой `uv sync --locked`. Скопируйте `env.example` в `.env` и заполните параметры `DB_*` для отдельной базы PostgreSQL. Примените миграции командой `uv run alembic upgrade head` и проверьте соответствие схемы через `uv run alembic check`. Тесты ограничений запускаются через `uv run pytest` на SQLite в памяти. Веса моделей для этих проверок не нужны.
 

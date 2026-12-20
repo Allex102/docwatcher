@@ -1,25 +1,18 @@
 import asyncio
-import os
 from logging.config import fileConfig
 from pathlib import Path
 
 from dotenv import load_dotenv
-from sqlalchemy import URL, pool
+from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
+from docwatcher.database import database_url
 from docwatcher.models import Base
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 config = context.config
-url = URL.create(
-    "postgresql+asyncpg",
-    username=os.environ["DB_USER"],
-    password=os.environ["DB_PASSWORD"],
-    host=os.environ["DB_HOST"],
-    port=int(os.environ["DB_PORT"]),
-    database=os.environ["DB_NAME"],
-)
+url = database_url()
 config.set_main_option(
     "sqlalchemy.url", url.render_as_string(hide_password=False).replace("%", "%%")
 )
