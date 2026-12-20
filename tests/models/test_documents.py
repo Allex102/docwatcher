@@ -9,6 +9,14 @@ from docwatcher.models.documents import Document, DocumentVersion
 from docwatcher.models.users import Membership, Tenant, User
 
 
+def test_document_table_name_and_version_reference():
+    assert Document.__tablename__ == "documents"
+    assert {fk.target_fullname for fk in DocumentVersion.__table__.foreign_keys} == {
+        "documents.id",
+        "documents.tenant_id",
+    }
+
+
 @pytest.mark.parametrize("invalid", ["owner", "tenant", "duplicate", "zero"])
 def test_document_constraints(invalid):
     engine = create_engine("sqlite://")

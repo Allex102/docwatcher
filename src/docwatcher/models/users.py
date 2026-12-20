@@ -8,6 +8,7 @@ from .base import Base, Record
 
 class Tenant(Record, Base):
     """Организации"""
+
     __tablename__ = "tenants"
 
     name: Mapped[str]
@@ -15,6 +16,7 @@ class Tenant(Record, Base):
 
 class User(Record, Base):
     """Пользователи"""
+
     __tablename__ = "users"
 
     email: Mapped[str] = mapped_column(unique=True)
@@ -23,6 +25,7 @@ class User(Record, Base):
 
 class Membership(Base):
     """Членство"""
+
     __tablename__ = "memberships"
 
     tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id"), primary_key=True)

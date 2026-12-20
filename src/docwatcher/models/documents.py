@@ -10,9 +10,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, Record
 
+
 class Document(Record, Base):
     """Документы"""
-    __tablename__ = "models"
+
+    __tablename__ = "documents"
     __table_args__ = (
         ForeignKeyConstraint(
             ["tenant_id", "owner_id"], ["memberships.tenant_id", "memberships.user_id"]
@@ -27,10 +29,11 @@ class Document(Record, Base):
 
 class DocumentVersion(Record, Base):
     """Версии документов"""
+
     __tablename__ = "document_versions"
     __table_args__ = (
         ForeignKeyConstraint(
-            ["tenant_id", "document_id"], ["models.tenant_id", "models.id"]
+            ["tenant_id", "document_id"], ["documents.tenant_id", "documents.id"]
         ),
         UniqueConstraint("tenant_id", "document_id", "version"),
         CheckConstraint("version > 0", name="positive_version"),
