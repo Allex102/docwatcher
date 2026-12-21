@@ -1,5 +1,3 @@
-"""One session advisory lock per version. No transaction spans model or Qdrant I/O."""
-
 import logging
 from datetime import timedelta
 from uuid import UUID
@@ -28,7 +26,7 @@ async def _start(conn: AsyncConnection, version_id: UUID, bucket: str) -> Vector
         )
         if not job or job.cleanup:
             return job
-        # Same lock order as reindex, reprocess and DELETE.
+
         doc = await session.get(Document, job.document_id, with_for_update=True)
         version = await session.get(DocumentVersion, version_id, with_for_update=True)
         if not doc or doc.deleting or not version or version.tenant_id != job.tenant_id:

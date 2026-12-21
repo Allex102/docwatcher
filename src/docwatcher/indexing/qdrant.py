@@ -2,9 +2,8 @@ from typing import Any
 
 import httpx
 
+from docwatcher.indexing.enums import EmbeddingVars
 from docwatcher.models import DocumentChunk, VectorJob
-
-from .embeddings import DIMENSION
 
 
 class Qdrant:
@@ -13,7 +12,7 @@ class Qdrant:
         self.path = f"/collections/{collection}"
 
     async def ensure(self) -> None:
-        expected = {"size": DIMENSION, "distance": "Cosine"}
+        expected = {"size": EmbeddingVars.DIMENSION, "distance": "Cosine"}
         info = await self.client.get(self.path)
         if info.status_code == 404:
             created = await self.client.put(self.path, json={"vectors": expected})

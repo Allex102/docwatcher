@@ -52,8 +52,10 @@ class Settings(BaseSettings):
     kafka_bootstrap_servers: NonEmpty = "127.0.0.1:9092"
     qdrant_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:6333")
     qdrant_collection: str = Field(default="docwatcher_e5_v1", pattern=r"^[a-zA-Z0-9_-]+$")
+    qdrant_timeout: int = 30
     embedding_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8081")
     embedding_model: NonEmpty = "intfloat/multilingual-e5-small"
+    embedding_timeout: int = 120
     embedding_revision: NonEmpty = "main"
     embedding_batch_size: int = Field(default=8, ge=1, le=16)
     ingestion_timeout: int = Field(default=120, ge=1, le=1800)
@@ -64,6 +66,7 @@ class Settings(BaseSettings):
     app_env: Literal["development", "testing", "production"] = "development"
     api_port: Port = 8000
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    cache_limit: int = 4096
 
     @model_validator(mode="after")
     def check_overlap(self) -> "Settings":

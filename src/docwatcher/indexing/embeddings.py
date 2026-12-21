@@ -6,7 +6,7 @@ from typing import Protocol
 
 import httpx
 
-DIMENSION = 384
+from docwatcher.indexing.enums import EmbeddingVars
 
 
 class Provider(Protocol):
@@ -17,8 +17,6 @@ class Provider(Protocol):
 
 
 class TEI:
-    """Hugging Face Text Embeddings Inference, using the model's 512-token tokenizer."""
-
     def __init__(self, client: httpx.AsyncClient, model: str, revision: str):
         self.client = client
         self.version = f"{model}@{revision}"
@@ -45,7 +43,7 @@ class TEI:
 def normalize(vector: list[float]) -> list[float]:
     if (
         not isinstance(vector, list)
-        or len(vector) != DIMENSION
+        or len(vector) != EmbeddingVars.DIMENSION
         or any(type(item) not in (int, float) for item in vector)
     ):
         raise ValueError("Invalid embedding")
@@ -57,6 +55,9 @@ def normalize(vector: list[float]) -> list[float]:
 
 class Embeddings:
     def __init__(self, provider: Provider, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("Batch size must be positive")
+
         self.provider = provider
         self.batch_size = batch_size
         self.cache: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
@@ -84,6 +85,6 @@ class Embeddings:
                 raise ValueError("Unexpected embedding count")
             for key, vector in zip(batch, vectors, strict=True):
                 found[key] = self.cache[key] = normalize(vector)
-                if len(self.cache) > 4096:
+                if len(self.cache) > EmbeddingVars.CACHE_LIMIT:
                     self.cache.popitem(last=False)
-        return [found[key] for key in keys]
+        return [found[key].copy() for key in keys]

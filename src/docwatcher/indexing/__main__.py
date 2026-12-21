@@ -23,9 +23,13 @@ async def main() -> None:
     try:
         async with (
             httpx.AsyncClient(
-                base_url=str(settings.embedding_url), timeout=120, trust_env=False
+                base_url=str(settings.embedding_url),
+                timeout=settings.embedding_timeout,
+                trust_env=False,
             ) as model,
-            httpx.AsyncClient(base_url=str(settings.qdrant_url), timeout=30, trust_env=False) as db,
+            httpx.AsyncClient(
+                base_url=str(settings.qdrant_url), timeout=settings.qdrant_timeout, trust_env=False
+            ) as db,
         ):
             embed = Embeddings(
                 TEI(model, settings.embedding_model, settings.embedding_revision),
@@ -34,7 +38,7 @@ async def main() -> None:
             store = Qdrant(db, settings.qdrant_collection)
             while True:
                 if not await run_once(engine, settings.s3.bucket, embed, store):
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(5)
     finally:
         await engine.dispose()
 

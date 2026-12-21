@@ -116,8 +116,14 @@ class DocumentRepository:
         doc = await self.get(doc_id, lock=True)
         versions = [v for v in await self.versions(doc) if v.chunk_count]
         if not versions or any(
-            v.status not in (VersionStatus.CHUNKED, VersionStatus.INDEXED)
-            and v.error_code != "indexing_failed"
+            not (
+                v.status
+                in {
+                    VersionStatus.CHUNKED,
+                    VersionStatus.INDEXED,
+                }
+                or (v.status == VersionStatus.FAILED and v.error_code == "indexing_failed")
+            )
             for v in versions
         ):
             raise IngestionConflict
