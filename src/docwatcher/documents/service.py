@@ -13,7 +13,7 @@ from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.documents.validation import inspect_file
 from docwatcher.exceptions.base import StorageUnavailable
-from docwatcher.models import Document, DocumentVersion
+from docwatcher.models import Document, DocumentVersion, IngestionEvent
 from docwatcher.models.documents import PendingUpload
 
 
@@ -76,6 +76,7 @@ class DocumentService:
                     content_hash=info.digest,
                 )
                 await repo.save(version)
+                await repo.save(IngestionEvent(version_id=version.id, bucket=storage.bucket))
                 return version
         except Exception:
             try:
@@ -117,3 +118,9 @@ class DocumentService:
         async with self.transaction() as repo:
             doc = await repo.get(doc_id, lock=True, deleting=True)
             await repo.purge(doc)
+
+    async def reprocess(self, doc_id: UUID, number: int) -> DocumentVersion:
+        if not self.storage:
+            raise StorageUnavailable
+        async with self.transaction() as repo:
+            return await repo.reprocess(doc_id, number, self.storage.bucket)

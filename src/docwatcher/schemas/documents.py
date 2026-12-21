@@ -14,6 +14,8 @@ class Version(BaseModel):
     size_bytes: int
     content_hash: str
     status: VersionStatus
+    chunk_count: int
+    error_code: str | None
     created_at: datetime
 
 

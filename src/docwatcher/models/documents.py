@@ -74,6 +74,8 @@ class DocumentVersion(Record, Base):
     object_key: Mapped[str] = mapped_column(unique=True)
     size_bytes: Mapped[int] = mapped_column(BigInteger)
     content_hash: Mapped[str]
+    chunk_count: Mapped[int] = mapped_column(server_default="0")
+    error_code: Mapped[str | None]
     status: Mapped[VersionStatus] = mapped_column(
         Enum(
             VersionStatus,

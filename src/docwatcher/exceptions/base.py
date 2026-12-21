@@ -6,6 +6,10 @@ class AppError(Exception):
     detail = "Internal server error"
 
 
+class ExtractionError(Exception):
+    """The original cannot be converted into usable text."""
+
+
 class DatabaseUnavailable(AppError):
     status_code = 503
     code = "database_unavailable"
