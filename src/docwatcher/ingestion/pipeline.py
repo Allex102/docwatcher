@@ -1,44 +1,31 @@
-"""Transactional outbox and version-scoped ingestion. No network I/O under row locks."""
-
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from uuid import UUID
+from random import uniform
 
-from pydantic import BaseModel, PositiveInt
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.documents.storage import DocumentStorage
+from docwatcher.dto import Job
 from docwatcher.exceptions import StorageUnavailable
+from docwatcher.ingestion.enums import KafkaVars
 from docwatcher.ingestion.text import ExtractionError, extract, split_pages
 from docwatcher.models import Document, DocumentChunk, DocumentVersion, IngestionEvent
+from docwatcher.schemas.ingestion import Message
 
-MAX_ATTEMPTS = 3
 Factory = async_sessionmaker[AsyncSession]
 
 
-class Message(BaseModel):
-    version_id: UUID
-    attempt: PositiveInt
-    error_code: str | None = None
-
-
-@dataclass
-class Job:
-    session: AsyncSession
-    event: IngestionEvent
-    version: DocumentVersion
+"""Блокируем задачу"""
 
 
 @asynccontextmanager
 async def lock_job(factory: Factory, bucket: str, message: Message) -> AsyncIterator[Job | None]:
-    # The same locks serialize result writes, retries, redelivery and document deletion.
     async with factory.begin() as session:
         row = (
             await session.execute(
@@ -57,6 +44,9 @@ async def lock_job(factory: Factory, bucket: str, message: Message) -> AsyncIter
             )
         ).one_or_none()
         yield Job(session, row[0], row[1]) if row else None
+
+
+"""Выполнение списка джобов"""
 
 
 async def publish_batch(
@@ -85,7 +75,7 @@ async def publish_batch(
             error_code=error if event.dead else None,
         )
         await send(message)
-        # Kafka can deliver before this transaction. Never regress an advanced job.
+
         async with lock_job(factory, bucket, message) as job:
             if job:
                 current, version = job.event, job.version
@@ -124,15 +114,17 @@ async def process(
             if not job:
                 return
             event, version = job.event, job.version
-            retry = isinstance(exc, StorageUnavailable) and event.attempt < MAX_ATTEMPTS
+            retry = isinstance(exc, StorageUnavailable) and event.attempt < KafkaVars.MAX_ATTEMPTS
             version.error_code = (
                 "storage_unavailable"
                 if isinstance(exc, StorageUnavailable)
                 else "extraction_failed"
             )
             event.published_at = None
+            delay = min(60, 2**event.attempt)
+            delay += uniform(0, delay * 0.2)
             if retry:
-                event.available_at = func.now() + timedelta(seconds=2**event.attempt)
+                event.available_at = func.now() + timedelta(seconds=delay)
                 event.attempt += 1
                 version.status = VersionStatus.PENDING
             else:

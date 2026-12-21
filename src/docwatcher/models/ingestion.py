@@ -17,8 +17,6 @@ from .base import Base
 
 
 class IngestionEvent(Base):
-    """One outstanding delivery per version. Retries advance the attempt atomically."""
-
     __tablename__ = "ingestion_outbox"
 
     version_id: Mapped[UUID] = mapped_column(

@@ -1,7 +1,4 @@
-"""Extract page text and split it into deterministic, overlapping character spans."""
-
 from collections.abc import Iterator
-from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -11,26 +8,9 @@ from zipfile import ZipFile
 from defusedxml.ElementTree import iterparse  # type: ignore[import-untyped]
 from pypdf import PdfReader
 
-
-class ExtractionError(Exception):
-    """The original cannot be converted into usable text."""
-
-
-@dataclass(frozen=True)
-class Page:
-    number: int | None
-    text: str
-
-
-@dataclass(frozen=True)
-class Chunk:
-    id: UUID
-    index: int
-    page: int | None
-    start: int
-    end: int
-    content: str
-    digest: str
+from docwatcher.dto import Chunk, Page
+from docwatcher.exceptions import ExtractionError
+from docwatcher.ingestion.enums import ChunkVars
 
 
 def _docx_text(data: bytes) -> str:
@@ -51,7 +31,7 @@ def _pages(filename: str, data: bytes) -> Iterator[Page]:
     match Path(filename).suffix.lower():
         case ".pdf":
             reader = PdfReader(BytesIO(data))
-            if reader.is_encrypted or len(reader.pages) > 5000:
+            if reader.is_encrypted or len(reader.pages) > ChunkVars.MAX_CHUNKS:
                 raise ExtractionError
             for number, page in enumerate(reader.pages, start=1):
                 yield Page(number, page.extract_text())
@@ -70,12 +50,11 @@ def extract(filename: str, data: bytes) -> list[Page]:
         for page in _pages(filename, data):
             text = page.text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
             total += len(text)
-            if total > 20 * 1024 * 1024:
+            if total > ChunkVars.MAX_EXTRACTED_CHARS:
                 raise ExtractionError
             if text.strip():
                 pages.append(Page(page.number, text))
     except Exception as exc:
-        # Parser errors can include document fragments; never publish them.
         raise ExtractionError from exc
     if not pages:
         raise ExtractionError
@@ -84,12 +63,16 @@ def extract(filename: str, data: bytes) -> list[Page]:
 
 def split_pages(version_id: UUID, pages: list[Page], size: int, overlap: int) -> list[Chunk]:
     chunks: list[Chunk] = []
+
+    if size <= 0 or not 0 <= overlap < size:
+        raise ValueError("Invalid chunk size or overlap")
+
     for page in pages:
         for start in range(0, len(page.text), size - overlap):
             end = min(start + size, len(page.text))
             content = page.text[start:end]
             if content.strip():
-                if len(chunks) >= 30000:
+                if len(chunks) >= ChunkVars.MAX_CHUNKS:
                     raise ExtractionError
                 digest = sha256(content.encode()).hexdigest()
                 identity = uuid5(version_id, f"{page.number}:{start}:{end}:{digest}")
