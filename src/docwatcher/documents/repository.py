@@ -4,7 +4,7 @@ from sqlalchemy import Select, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from docwatcher.exceptions import DocumentNotFound, Forbidden
-from docwatcher.models import Document, DocumentVersion, Membership
+from docwatcher.models import Document, DocumentVersion, IngestionEvent, Membership
 from docwatcher.models.documents import PendingUpload
 
 
@@ -75,7 +75,7 @@ class DocumentRepository:
         )
         return result is not None
 
-    async def save(self, item: Document | DocumentVersion | PendingUpload) -> None:
+    async def save(self, item: Document | DocumentVersion | PendingUpload | IngestionEvent) -> None:
         self.session.add(item)
         await self.session.flush()
 

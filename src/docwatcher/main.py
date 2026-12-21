@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 
+from docwatcher import __version__
 from docwatcher.api.documents import router as documents_router
 from docwatcher.api.health import router as health_router
 from docwatcher.config import Settings
@@ -11,6 +12,7 @@ from docwatcher.middleware.request_logging import log_request
 def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="DocWatcher",
+        version=__version__,
         lifespan=create_lifespan(settings),
     )
 

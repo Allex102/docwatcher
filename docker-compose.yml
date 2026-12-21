@@ -31,7 +31,47 @@ services:
       timeout: 5s
       retries: 15
 
+  kafka:
+    image: apache/kafka:4.1.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:29093,HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,HOST://127.0.0.1:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    ports:
+      - "127.0.0.1:9092:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:29092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+
+  kafka-init:
+    image: apache/kafka:4.1.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        for topic in document.uploaded document.ingestion.dlq; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic "$$topic" --partitions 3 --replication-factor 1
+        done
+
   backend:
+    image: docwatcher-backend:dev
+    pull_policy: never
     build:
       context: .
       dockerfile: Dockerfile.dev
@@ -41,7 +81,10 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
-    environment:
+    environment: &app-env
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      CHUNK_SIZE: ${CHUNK_SIZE:-1000}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-150}
       S3_ENDPOINT_URL: http://seaweedfs:8333
       NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1},seaweedfs"
       no_proxy: "${no_proxy:-localhost,127.0.0.1},seaweedfs"
@@ -72,6 +115,26 @@ services:
       timeout: 5s
       retries: 5
 
+  publisher: &background
+    image: docwatcher-backend:dev
+    pull_policy: never
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    command: ["python", "-m", "docwatcher.ingestion", "publisher"]
+    environment: *app-env
+    volumes:
+      - ./src:/app/src:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    restart: on-failure
+
+  worker:
+    <<: *background
+    command: ["python", "-m", "docwatcher.ingestion", "worker"]
+
 volumes:
+  kafka_data:
   seaweedfs_data:
   postgres_data:

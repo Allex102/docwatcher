@@ -1,0 +1,70 @@
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from .base import Base
+
+
+class IngestionEvent(Base):
+    """One outstanding delivery per version. Retries advance the attempt atomically."""
+
+    __tablename__ = "ingestion_outbox"
+
+    version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("document_versions.id", ondelete="CASCADE"), primary_key=True
+    )
+    bucket: Mapped[str]
+    attempt: Mapped[int] = mapped_column(server_default="1")
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dead: Mapped[bool] = mapped_column(server_default="false")
+
+
+Index(
+    "ix_ingestion_due",
+    IngestionEvent.bucket,
+    IngestionEvent.available_at,
+    postgresql_where=IngestionEvent.published_at.is_(None),
+)
+
+
+class DocumentChunk(Base):
+    __tablename__ = "document_chunks"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "document_id", "version"],
+            [
+                "document_versions.tenant_id",
+                "document_versions.document_id",
+                "document_versions.version",
+            ],
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("tenant_id", "document_id", "version", "chunk_index"),
+        CheckConstraint("start_offset >= 0 AND end_offset > start_offset", name="chunk_offsets"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[UUID]
+    document_id: Mapped[UUID]
+    version: Mapped[int]
+    chunk_index: Mapped[int]
+    page_number: Mapped[int | None]
+    start_offset: Mapped[int]
+    end_offset: Mapped[int]
+    content: Mapped[str]
+    content_hash: Mapped[str]
+    attributes: Mapped[dict[str, int | str]] = mapped_column("metadata", JSON)

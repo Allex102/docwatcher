@@ -21,8 +21,17 @@ from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.service import DocumentService
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.exceptions import StorageUnavailable
+from docwatcher.ingestion.pipeline import Message, process, publish_batch
 from docwatcher.main import create_app
-from docwatcher.models import Document, DocumentVersion, Membership, Tenant, User
+from docwatcher.models import (
+    Document,
+    DocumentChunk,
+    DocumentVersion,
+    IngestionEvent,
+    Membership,
+    Tenant,
+    User,
+)
 from docwatcher.models.documents import PendingUpload
 
 pytestmark = [
@@ -348,3 +357,99 @@ async def test_recovery_before_bucket_creation(scenario: Scenario) -> None:
     assert await recover_uploads(factory, storage, apply=True) == 1
     assert await recover_uploads(factory, storage, apply=False) == 0
     assert not storage.bucket_exists()
+
+
+async def test_ingestion_redelivery_and_delete(scenario: Scenario) -> None:
+    client, storage = scenario.client, scenario.storage
+    factory = scenario.app.state.session_factory
+    settings = scenario.app.state.settings
+    created = await client.post(path, files=files)
+    url = f"{path}/{created.json()['document_id']}"
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+        if len(sent) == 1:
+            raise ConnectionError("lost broker acknowledgement")
+
+    with pytest.raises(ConnectionError):
+        await publish_batch(factory, storage.bucket, send)
+    assert await publish_batch(factory, storage.bucket, send) == 1
+    assert sent[0] == sent[1]
+    await asyncio.gather(*(process(factory, storage, settings, m) for m in sent))
+    await process(factory, storage, settings, sent[0])
+    version = (await client.get(url)).json()["versions"][0]
+    assert version["status"] == "chunked" and version["chunk_count"] == 1
+    query = select(DocumentChunk).where(DocumentChunk.document_id == UUID(version["document_id"]))
+    async with factory() as session:
+        chunk = (await session.scalars(query)).one()
+        assert chunk.content == "hello" and chunk.attributes["format"] == "txt"
+    assert (await client.delete(url)).status_code == 204
+    await process(factory, storage, settings, sent[0])
+    async with factory() as session:
+        assert await session.scalar(query) is None
+
+
+async def test_retry_backoff_and_dlq(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage = scenario.storage
+    factory = scenario.app.state.session_factory
+    settings = scenario.app.state.settings
+    created = await scenario.client.post(path, files=files)
+    url = f"{path}/{created.json()['document_id']}"
+    sent: list[Message] = []
+    monkeypatch.setattr(storage, "read", fail)
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    for attempt in range(1, 4):
+        assert await publish_batch(factory, storage.bucket, send) == 1
+        message = sent[-1]
+        assert message.attempt == attempt and message.error_code is None
+        await process(factory, storage, settings, message)
+        await process(factory, storage, settings, message)
+        if attempt < 3:
+            assert await publish_batch(factory, storage.bucket, send) == 0
+            async with factory.begin() as session:
+                await session.execute(
+                    update(IngestionEvent)
+                    .where(IngestionEvent.version_id == message.version_id)
+                    .values(available_at=func.now())
+                )
+    assert await publish_batch(factory, storage.bucket, send) == 1
+    assert sent[-1].error_code == "storage_unavailable"
+    assert await publish_batch(factory, storage.bucket, send) == 0
+    version = (await scenario.client.get(url)).json()["versions"][0]
+    assert version["status"] == "failed" and version["chunk_count"] == 0
+
+
+async def test_delete_while_processing(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage = scenario.storage
+    factory = scenario.app.state.session_factory
+    created = await scenario.client.post(path, files=files)
+    url = f"{path}/{created.json()['document_id']}"
+    started, resume = Event(), Event()
+    read = storage.read
+
+    def slow_read(key: str, size: int, digest: str) -> bytes:
+        data = read(key, size, digest)
+        started.set()
+        assert resume.wait(10)
+        return data
+
+    monkeypatch.setattr(storage, "read", slow_read)
+    async with factory() as session:
+        version_id = await session.scalar(
+            select(IngestionEvent.version_id).where(IngestionEvent.bucket == storage.bucket)
+        )
+    message = Message(version_id=version_id, attempt=1)
+    task = asyncio.create_task(process(factory, storage, scenario.app.state.settings, message))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        assert (await scenario.client.delete(url)).status_code == 204
+    finally:
+        resume.set()
+        await task
+    async with factory() as session:
+        assert await session.get(IngestionEvent, version_id) is None
+        assert await session.get(DocumentVersion, version_id) is None

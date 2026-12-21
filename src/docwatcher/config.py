@@ -1,6 +1,14 @@
 from typing import Annotated, Literal
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, PositiveInt, SecretStr
+from pydantic import (
+    AnyHttpUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    SecretStr,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Port = Annotated[int, Field(ge=1, le=65535)]
@@ -41,7 +49,16 @@ class Settings(BaseSettings):
     )
 
     db: DatabaseSettings
+    kafka_bootstrap_servers: NonEmpty = "127.0.0.1:9092"
+    chunk_size: int = Field(default=1000, ge=1, le=8192)
+    chunk_overlap: int = Field(default=150, ge=0)
     s3: S3Settings | None = None
     app_env: Literal["development", "testing", "production"] = "development"
     api_port: Port = 8000
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+
+    @model_validator(mode="after")
+    def check_overlap(self) -> "Settings":
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE")
+        return self

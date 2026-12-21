@@ -13,7 +13,7 @@ from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.documents.validation import inspect_file
 from docwatcher.exceptions.base import StorageUnavailable
-from docwatcher.models import Document, DocumentVersion
+from docwatcher.models import Document, DocumentVersion, IngestionEvent
 from docwatcher.models.documents import PendingUpload
 
 
@@ -76,6 +76,7 @@ class DocumentService:
                     content_hash=info.digest,
                 )
                 await repo.save(version)
+                await repo.save(IngestionEvent(version_id=version.id, bucket=storage.bucket))
                 return version
         except Exception:
             try:
