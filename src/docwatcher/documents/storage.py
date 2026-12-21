@@ -1,3 +1,4 @@
+from hashlib import sha256
 from typing import BinaryIO
 
 import boto3
@@ -6,6 +7,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from botocore.session import get_session
 
 from docwatcher.config import S3Settings
+from docwatcher.documents.files import MAX_BYTES
 from docwatcher.exceptions.base import AppError
 
 
@@ -38,12 +40,19 @@ class DocumentStorage:
     def close(self) -> None:
         self.client.close()
 
-    def _ensure_bucket(self) -> None:
+    def bucket_exists(self) -> bool:
         try:
             self.client.head_bucket(Bucket=self.bucket)
         except ClientError as exc:
-            if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
-                raise
+            if exc.response["ResponseMetadata"]["HTTPStatusCode"] == 404:
+                return False
+            raise StorageUnavailable from exc
+        except (BotoCoreError, OSError) as exc:
+            raise StorageUnavailable from exc
+        return True
+
+    def _ensure_bucket(self) -> None:
+        if not self.bucket_exists():
             try:
                 self.client.create_bucket(Bucket=self.bucket)
             except self.client.exceptions.BucketAlreadyOwnedByYou:
@@ -55,6 +64,21 @@ class DocumentStorage:
             self.client.put_object(Bucket=self.bucket, Key=key, Body=stream, ContentLength=size)
         except (BotoCoreError, ClientError, OSError) as exc:
             raise StorageUnavailable from exc
+
+    def read(self, key: str, size: int, digest: str) -> bytes:
+        if not 0 < size <= MAX_BYTES:
+            raise StorageUnavailable
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=key)
+            with response["Body"] as body:
+                if response["ContentLength"] != size:
+                    raise StorageUnavailable
+                data: bytes = body.read(size + 1)
+        except (BotoCoreError, ClientError, OSError) as exc:
+            raise StorageUnavailable from exc
+        if len(data) != size or sha256(data).hexdigest() != digest:
+            raise StorageUnavailable
+        return data
 
     def remove(self, key: str) -> None:
         try:

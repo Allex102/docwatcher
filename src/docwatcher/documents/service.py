@@ -8,10 +8,12 @@ from anyio import to_thread
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from docwatcher.documents.cleanup import discard_upload
 from docwatcher.documents.files import inspect_file
 from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.storage import DocumentStorage, StorageUnavailable
 from docwatcher.models import Document, DocumentVersion
+from docwatcher.models.documents import PendingUpload
 
 
 class DocumentService:
@@ -34,53 +36,63 @@ class DocumentService:
             await repo.check_membership()
             yield repo
 
-    @asynccontextmanager
-    async def upload_transaction(
-        self, storage: DocumentStorage
-    ) -> AsyncIterator[tuple[DocumentRepository, list[DocumentVersion]]]:
-        pending: list[DocumentVersion] = []
-        try:
-            async with self.transaction() as repo:
-                yield repo, pending
-        except Exception:
-            # A lost COMMIT response can mean success. Only remove confirmed orphans.
-            for version in pending:
-                try:
-                    async with self.factory() as session:
-                        if await session.get(DocumentVersion, version.id) is None:
-                            await to_thread.run_sync(storage.remove, version.object_key)
-                except (SQLAlchemyError, StorageUnavailable, OSError):
-                    logging.getLogger(__name__).error("Document storage cleanup failed")
-            raise
-
     async def upload(
         self, filename: str, stream: BinaryIO, doc_id: UUID | None = None
     ) -> DocumentVersion:
-        if not self.storage:
+        storage = self.storage
+        if not storage:
             raise StorageUnavailable
         info = await to_thread.run_sync(inspect_file, filename, stream)
-        async with self.upload_transaction(self.storage) as (repo, pending):
-            if doc_id is None:
-                doc = Document(tenant_id=self.tenant, owner_id=self.owner, title=info.name)
-                await repo.save(doc)
-                number = 1
-            else:
-                doc = await repo.get(doc_id, lock=True)
-                number = await repo.next_version(doc)
-            key = f"{self.tenant}/{doc.id}/{uuid4()}"
-            version = DocumentVersion(
-                tenant_id=self.tenant,
-                document_id=doc.id,
-                version=number,
-                filename=info.name,
-                object_key=key,
-                size_bytes=info.size,
-                content_hash=info.digest,
-            )
-            await repo.save(version)
-            pending.append(version)
-            await to_thread.run_sync(self.storage.put, key, stream, info.size)
-            return version
+        target = doc_id or uuid4()
+        key = f"{self.tenant}/{target}/{uuid4()}"
+        async with self.transaction() as repo:
+            if doc_id is not None:
+                await repo.get(target)
+            await repo.save(PendingUpload(bucket=storage.bucket, object_key=key))
+
+        try:
+            await to_thread.run_sync(storage.put, key, stream, info.size)
+            async with self.transaction() as repo:
+                if not await repo.finish_upload(storage.bucket, key):
+                    raise StorageUnavailable
+                if doc_id is None:
+                    doc = Document(
+                        id=target, tenant_id=self.tenant, owner_id=self.owner, title=info.name
+                    )
+                    await repo.save(doc)
+                    number = 1
+                else:
+                    # Recheck access and deletion after PUT, then serialize version numbering.
+                    doc = await repo.get(target, lock=True)
+                    number = await repo.next_version(doc)
+                version = DocumentVersion(
+                    tenant_id=self.tenant,
+                    document_id=target,
+                    version=number,
+                    filename=info.name,
+                    object_key=key,
+                    size_bytes=info.size,
+                    content_hash=info.digest,
+                )
+                await repo.save(version)
+                return version
+        except Exception:
+            try:
+                await discard_upload(self.factory, storage, key)
+            except (SQLAlchemyError, StorageUnavailable, OSError):
+                logging.getLogger(__name__).error("Document storage cleanup deferred")
+            raise
+
+    async def download(self, doc_id: UUID, number: int) -> tuple[str, bytes]:
+        if not self.storage:
+            raise StorageUnavailable
+        async with self.transaction() as repo:
+            doc = await repo.get(doc_id)
+            version = await repo.version(doc, number)
+        content = await to_thread.run_sync(
+            self.storage.read, version.object_key, version.size_bytes, version.content_hash
+        )
+        return version.filename, content
 
     async def list_documents(self, limit: int, offset: int) -> list[Document]:
         async with self.transaction() as repo:
@@ -98,8 +110,9 @@ class DocumentService:
         async with self.transaction() as repo:
             doc = await repo.get(doc_id, lock=True, deleting=True)
             doc.deleting = True
+            keys = [version.object_key for version in await repo.versions(doc)]
+        for key in keys:
+            await to_thread.run_sync(self.storage.remove, key)
         async with self.transaction() as repo:
             doc = await repo.get(doc_id, lock=True, deleting=True)
-            for version in await repo.versions(doc):
-                await to_thread.run_sync(self.storage.remove, version.object_key)
             await repo.purge(doc)

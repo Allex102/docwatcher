@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from docwatcher.exceptions.base import AppError
 from docwatcher.models import Document, DocumentVersion, Membership
+from docwatcher.models.documents import PendingUpload
 
 
 class Forbidden(AppError):
@@ -66,7 +67,27 @@ class DocumentRepository:
         latest = await self.session.scalar(self._versions(doc).limit(1))
         return latest.version + 1 if latest else 1
 
-    async def save(self, item: Document | DocumentVersion) -> None:
+    async def version(self, doc: Document, number: int) -> DocumentVersion:
+        version = await self.session.scalar(
+            self._versions(doc).where(DocumentVersion.version == number)
+        )
+        if version is None:
+            raise DocumentNotFound
+        return version
+
+    async def finish_upload(self, bucket: str, key: str) -> bool:
+        result = await self.session.scalar(
+            delete(PendingUpload)
+            .where(
+                PendingUpload.bucket == bucket,
+                PendingUpload.object_key == key,
+                PendingUpload.cleaning.is_(False),
+            )
+            .returning(PendingUpload.object_key)
+        )
+        return result is not None
+
+    async def save(self, item: Document | DocumentVersion | PendingUpload) -> None:
         self.session.add(item)
         await self.session.flush()
 

@@ -17,7 +17,7 @@ def test_document_table_name_and_version_reference():
     }
 
 
-@pytest.mark.parametrize("invalid", ["owner", "tenant", "duplicate", "zero"])
+@pytest.mark.parametrize("invalid", ["owner", "tenant", "duplicate", "zero", "status"])
 def test_document_constraints(invalid):
     engine = create_engine("sqlite://")
     event.listen(engine, "connect", lambda db, _: db.execute("PRAGMA foreign_keys=ON"))
@@ -50,6 +50,7 @@ def test_document_constraints(invalid):
             "owner": documents.values(tenant_id=other),
             "tenant": versions.values(tenant_id=other, version=2, object_key="second"),
             "duplicate": versions.values(version=1, object_key="second"),
+            "status": versions.values(version=2, object_key="second", status="unknown"),
             "zero": versions.values(version=0, object_key="second"),
         }
         with pytest.raises(IntegrityError):

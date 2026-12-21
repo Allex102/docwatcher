@@ -14,6 +14,9 @@ from docwatcher.main import create_app
     ("name", "content"),
     [
         ("a.pdf", b"txt"),
+        ("truncated.pdf", b"%PDF-1.6"),
+        ("a.pdf", b"%PDF-1.6\nstartxref\n9999\n%%EOF"),
+        ("a.txt", b"end\xc3"),
         ("a.txt", b""),
         ("a.txt", b"\xff"),
         ("a.txt", b"x\0"),
@@ -39,7 +42,7 @@ def test_supported_files() -> None:
         archive.writestr("word/document.xml", "<document/>")
     for name, file in [
         ("пример.docx", stream),
-        ("a.PDF", BytesIO(b"%PDF-1.6")),
+        ("a.PDF", BytesIO(b"%PDF-1.6\nxref\n0 0\ntrailer\n<<>>\nstartxref\n9\n%%EOF")),
         ("a.txt", BytesIO("Текст".encode())),
     ]:
         info = inspect_file(name, file)
@@ -57,3 +60,30 @@ async def test_production_denies_dev_headers() -> None:
             "/api/v1/documents", headers={"X-User-ID": str(uuid4()), "X-Tenant-ID": str(uuid4())}
         )
         assert response.status_code == 403
+
+
+@pytest.mark.parametrize("xml", ["<document>", "<other/>", "<!DOCTYPE document><document/>"])
+def test_bad_docx_xml(xml: str) -> None:
+    stream = BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("word/document.xml", xml)
+    with pytest.raises(InvalidFile):
+        inspect_file("a.docx", stream)
+
+
+def test_utf8_crosses_buffer_boundary_at_size_limit() -> None:
+    data = b"x" * (256 * 1024 - 1) + "я".encode()
+    assert inspect_file("файл.txt", BytesIO(data.ljust(MAX_BYTES))).size == MAX_BYTES
+
+
+async def test_multipart_limit_before_upload() -> None:
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/v1/documents",
+            files={"file": ("big.txt", b"x" * (MAX_BYTES + 1024 * 1024))},
+        )
+        assert response.status_code == 413
+        assert response.json()["request_id"] == response.headers["X-Request-ID"]

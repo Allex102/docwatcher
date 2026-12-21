@@ -58,6 +58,12 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
         request.state.error_type = type(exc).__name__
         response = error_response(request, 500, AppError.code, AppError.detail)
 
+    # Starlette's body limiter can send a plain 413 outside the exception handlers.
+    if response.status_code == 413 and response.headers.get("content-type", "").startswith(
+        "text/plain"
+    ):
+        response = error_response(request, 413, "request_too_large", "Request body too large")
+
     response.headers["X-Request-ID"] = request_id
     status = response.status_code
 

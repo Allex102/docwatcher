@@ -579,7 +579,7 @@ requires-dist = [
     { name = "black", specifier = ">=26.5.1" },
     { name = "boto3", specifier = ">=1.36,<2" },
     { name = "email-validator", specifier = ">=2.3.0" },
-    { name = "fastapi", specifier = ">=0.139.0" },
+    { name = "fastapi", specifier = ">=0.168.3" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "mypy", specifier = ">=2.3.0" },
     { name = "passlib", specifier = ">=1.7.4" },
