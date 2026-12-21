@@ -17,10 +17,10 @@ from docwatcher.models import Document, DocumentVersion, Membership, Tenant, Use
 @pytest.mark.skipif(os.getenv("RUN_STORAGE_TESTS") != "1", reason="Requires PostgreSQL and S3")
 async def test_documents(monkeypatch: pytest.MonkeyPatch) -> None:
     config = Settings()
-    assert config.app_env == "testing" and config.minio
+    assert config.app_env == "testing" and config.s3
     bucket = f"test-{uuid4().hex}"
     app = create_app(
-        config.model_copy(update={"minio": config.minio.model_copy(update={"bucket": bucket})})
+        config.model_copy(update={"s3": config.s3.model_copy(update={"bucket": bucket})})
     )
     tenant, other, user = uuid4(), uuid4(), uuid4()
     path = "/api/v1/documents"
@@ -30,6 +30,10 @@ async def test_documents(monkeypatch: pytest.MonkeyPatch) -> None:
         factory = app.state.session_factory
         storage = app.state.storage
         s3 = storage.client
+
+        def object_keys() -> list[str]:
+            return [obj["Key"] for obj in s3.list_objects_v2(Bucket=bucket).get("Contents", [])]
+
         async with factory.begin() as session:
             session.add_all([Tenant(id=t, name="test") for t in (tenant, other)])
             session.add(User(id=user, email=f"{user}@example.org", password_hash="!"))
@@ -61,7 +65,7 @@ async def test_documents(monkeypatch: pytest.MonkeyPatch) -> None:
                 with monkeypatch.context() as patch:
                     patch.setattr(storage, "put", lost_response)
                     assert (await client.post(path, files=files)).status_code == 503
-                assert not list(s3.list_objects(bucket, recursive=True))
+                assert not object_keys()
                 response = await client.post(path, files=files)
                 assert response.status_code == 201, response.text
                 data = response.json()
@@ -84,9 +88,9 @@ async def test_documents(monkeypatch: pytest.MonkeyPatch) -> None:
                     2,
                     1,
                 ]
-                objects = list(s3.list_objects(bucket, recursive=True))
+                objects = object_keys()
                 assert len(objects) == 3
-                with s3.get_object(bucket, objects[0].object_name) as obj:
+                with s3.get_object(Bucket=bucket, Key=objects[0])["Body"] as obj:
                     assert obj.read() == b"hello"
                 with monkeypatch.context() as patch:
                     patch.setattr(storage, "remove", fail)
@@ -95,14 +99,16 @@ async def test_documents(monkeypatch: pytest.MonkeyPatch) -> None:
                 assert (await client.post(url + "/versions", files=files)).status_code == 404
                 assert (await client.delete(url)).status_code == 204
                 assert (await client.delete(url)).status_code == 404
-                assert not list(s3.list_objects(bucket, recursive=True))
+                assert not object_keys()
         finally:
             async with factory.begin() as session:
                 for model in (DocumentVersion, Document, Membership):
                     await session.execute(delete(model).where(model.tenant_id.in_([tenant, other])))
                 await session.execute(delete(User).where(User.id == user))
                 await session.execute(delete(Tenant).where(Tenant.id.in_([tenant, other])))
-            if s3.bucket_exists(bucket):
-                for obj in s3.list_objects(bucket, recursive=True):
-                    s3.remove_object(bucket, obj.object_name)
-                s3.remove_bucket(bucket)
+            try:
+                for key in object_keys():
+                    s3.delete_object(Bucket=bucket, Key=key)
+                s3.delete_bucket(Bucket=bucket)
+            except s3.exceptions.NoSuchBucket:
+                pass

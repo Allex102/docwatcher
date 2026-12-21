@@ -12,10 +12,10 @@ dependencies = [
     "argon2-cffi<24",
     "asyncpg>=0.31.0",
     "black>=26.5.1",
+    "boto3>=1.36,<2",
     "email-validator>=2.3.0",
     "fastapi>=0.139.0",
     "httpx>=0.28.1",
-    "minio>=7.2.20",
     "mypy>=2.3.0",
     "passlib>=1.7.4",
     "pre-commit>=4.6.1",
@@ -30,6 +30,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "boto3-stubs[s3]>=1.36,<2",
     "mypy>=2.3.0",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",

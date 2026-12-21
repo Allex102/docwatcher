@@ -2,7 +2,9 @@
 
 ## Локальный запуск через Docker Compose
 
-Нужны Docker Engine с BuildKit и Docker Compose v2 с поддержкой `--wait`. Выполните команды из корня проекта. Если `.env` уже есть, команда копирования сохранит его. Добавьте отсутствующие `MINIO_*` из `env.example`. Проверьте `DB_USER`, `DB_PASSWORD` и `DB_NAME` для локальной базы.
+Нужны Docker Engine с BuildKit и Docker Compose v2 с поддержкой `--wait`. Выполните команды из корня проекта. Если `.env` уже есть, команда копирования сохранит его. Добавьте отсутствующие `S3_*` из `env.example`. Проверьте `DB_USER`, `DB_PASSWORD` и `DB_NAME` для локальной базы.
+
+Если вы уже загружали документы в MinIO, сначала выполните [перенос оригиналов](#перенос-существующих-оригиналов).
 
 При переходе с прежних сервисов `db`, `api` и `migrate` один раз выполните `docker compose down --remove-orphans` перед запуском. Команда удалит старые контейнеры проекта и сохранит именованный том `postgres_data`. Чтобы подключить существующую базу, сохраните имя Compose-проекта и прежние учётные данные PostgreSQL.
 
@@ -14,7 +16,7 @@ curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/health/ready
 ```
 
-Compose запускает три сервиса. После проверки готовности `minio` и `postgres` (PostgreSQL 16) в контейнере `backend` выполняется `entrypoint.sh`. Скрипт проверяет подключение к БД, применяет `alembic upgrade head` и запускает Uvicorn. При ошибке миграции запуск прерывается. Подробности доступны через `docker compose logs backend postgres`.
+Compose запускает три сервиса. После проверки готовности `seaweedfs` и `postgres` (PostgreSQL 16) в контейнере `backend` выполняется `entrypoint.sh`. Скрипт проверяет подключение к БД, применяет `alembic upgrade head` и запускает Uvicorn. При ошибке миграции запуск прерывается. Подробности доступны через `docker compose logs backend postgres seaweedfs`.
 
 - Swagger UI доступен по адресу `http://127.0.0.1:8000/docs`. Проверка `/health` показывает состояние API, а `/health/ready` возвращает HTTP 503 при потере связи с БД.
 - Порты привязаны к `127.0.0.1`. В новом `env.example` заданы `API_PORT=8000` и `DB_PORT=5433`. Внутри сети Compose база доступна по адресу `postgres:5432`.
@@ -28,27 +30,27 @@ Compose запускает три сервиса. После проверки г
 | `make build` | Собирает образ и запускает проект с выводом логов в терминал. |
 | `make up` | Запускает готовые образы в фоне без пересборки и ждёт готовности API. |
 | `make stop` | Останавливает контейнеры. |
-| `make down` | Удаляет контейнеры и сеть проекта, сохраняя образы и тома PostgreSQL и MinIO. |
+| `make down` | Удаляет контейнеры и сеть проекта, сохраняя образы и тома PostgreSQL и SeaweedFS. |
 | `make logs` | Показывает логи сервисов. |
 | `make makemigration` | Создаёт ревизию Alembic в локальном каталоге миграций. Проверьте её перед применением. |
 | `make migrate` | Применяет новые миграции без перезапуска приложения. |
 | `make test`, `make lint`, `make format` | Запускают тесты, проверку и форматирование в работающем `backend`. |
-| `make test-integration` | Проверяет PostgreSQL и загрузку, версии и удаление в MinIO на временных данных. |
+| `make test-integration` | Проверяет PostgreSQL и загрузку, версии и удаление в SeaweedFS на временных данных. |
 | `make shell`, `make db` | Открывают Bash в `backend` или psql в `postgres`. |
 
 ## Конфигурация и запуск API на хосте
 
-Из корня проекта можно запустить PostgreSQL и MinIO в Docker, а API — через uv и Python 3.12+. Остановите контейнер `backend`, если он занимает тот же порт.
+Из корня проекта можно запустить PostgreSQL и SeaweedFS в Docker, а API — через uv и Python 3.12+. Остановите контейнер `backend`, если он занимает тот же порт.
 
 ```bash
 cp -n env.example .env
-docker compose up --wait postgres minio
+docker compose up --wait postgres seaweedfs
 uv sync --locked
 uv run --locked alembic upgrade head
 uv run --locked docwatcher
 ```
 
-Команда `docwatcher` слушает `127.0.0.1`. Адрес можно изменить параметром `--host`. Вне Compose миграции применяются отдельной командой. Для полностью локального запуска укажите в `.env` подключение к собственным PostgreSQL и MinIO и пропустите шаг с Docker.
+Команда `docwatcher` слушает `127.0.0.1`. Адрес можно изменить параметром `--host`. Вне Compose миграции применяются отдельной командой. Для полностью локального запуска укажите в `.env` подключение к собственным PostgreSQL и SeaweedFS и пропустите шаг с Docker.
 
 Pydantic Settings читает `.env` из текущего каталога. Переменные процесса имеют приоритет. API, Alembic и скрипт запуска используют одну конфигурацию.
 
@@ -71,7 +73,28 @@ Pydantic Settings читает `.env` из текущего каталога. П
 
 ## Phase 2 — локальная работа с документами
 
-При обновлении добавьте в существующий `.env` блок `MINIO_*` из `env.example` и смените тестовый ключ. Пересоберите backend. Compose хранит оригиналы в томе `minio_data`, S3 API доступен на `127.0.0.1:9000`. Для запуска Python на хосте задайте `MINIO_ENDPOINT` в формате `host:port`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_BUCKET` и `MINIO_SECURE` (TLS). При первой записи клиент создаёт бакет. В локальном Compose используются учётные данные администратора MinIO.
+В Compose SeaweedFS работает в режиме `weed mini`. Данные и метаданные хранятся в томе `seaweedfs_data`. На хост опубликован только S3 API. Бэкенд обращается к нему по адресу `http://seaweedfs:8333` и создаёт бакет при первой записи. В локальной среде используются административные ключи SeaweedFS. Замените тестовый секрет из `env.example` перед запуском.
+
+| Переменная | Назначение |
+|---|---|
+| `S3_ENDPOINT_URL` | URL с протоколом для запуска Python на хосте. Локально — `http://127.0.0.1:8333`, для TLS укажите `https://`. |
+| `S3_ACCESS_KEY`, `S3_SECRET_KEY` | Ключ доступа и секрет для SeaweedFS и клиента boto3. |
+| `S3_BUCKET` | Бакет оригиналов, по умолчанию `documents`. |
+
+### Перенос существующих оригиналов
+
+Новый том пуст. Если в прежнем хранилище есть документы, остановите запись до смены сервиса. Сохраните резервные копии базы и старого тома. Запустите только SeaweedFS командой `docker compose up --wait seaweedfs`, оставив прежний S3-сервис доступным для чтения.
+
+Настройте в rclone два S3-подключения `old` и `new` с адресами и ключами соответствующих сервисов. Для стандартного имени бакета используйте следующие команды.
+
+```bash
+rclone copy old:documents new:documents
+rclone check --download old:documents new:documents
+```
+
+Сохраните пути объектов без изменений. PostgreSQL хранит их в `object_key` для каждой версии. После успешной проверки запустите `docker compose up --build --wait`. Не удаляйте старый том до проверки переноса.
+
+### Работа с API
 
 До внедрения JWT запросы в development и testing используют заголовки `X-Tenant-ID` и `X-User-ID`. Сервер проверяет членство и ограничивает выборку владельцем в указанной организации. Заголовки можно подменить, поэтому используйте только локальные тестовые данные и не публикуйте API в сети. В production доступ к документам закрыт.
 
@@ -121,7 +144,7 @@ curl -fsS "${headers[@]}" "$url?limit=20&offset=0"
 
 После запуска Compose выполните `docker compose exec backend alembic check` и `make test-integration`. Тесты используют временную таблицу для проверки фиксации и отката транзакций, включая ошибку на этапе COMMIT. Также проверяются недоступность БД и закрытие соединения при остановке приложения. Пользовательские записи остаются без изменений.
 
-Для проверки с хоста укажите в `.env` тестовый MinIO и отдельную базу PostgreSQL с применёнными миграциями и выполните команды ниже. Первая проверяет соответствие схемы ORM-моделям, вторая запускает все тесты, включая PostgreSQL.
+Для проверки с хоста укажите в `.env` тестовый экземпляр SeaweedFS и отдельную базу PostgreSQL с применёнными миграциями и выполните команды ниже. Первая проверяет соответствие схемы ORM-моделям, вторая запускает все тесты, включая PostgreSQL.
 
 ```bash
 uv run --locked alembic check
@@ -170,7 +193,7 @@ APP_ENV=testing RUN_POSTGRES_TESTS=1 RUN_STORAGE_TESTS=1 uv run --locked pytest 
 ### Хранение данных
 - PostgreSQL — основная реляционная БД.
 - Qdrant — векторная база данных для хранения embeddings и выполнения similarity search.
-- MinIO — S3-compatible Object Storage для хранения оригинальных документов.
+- SeaweedFS — S3-compatible Object Storage для хранения оригинальных документов.
 
 ### Асинхронная обработка
 - RabbitMQ — брокер сообщений.
@@ -228,7 +251,7 @@ APP_ENV=testing RUN_POSTGRES_TESTS=1 RUN_STORAGE_TESTS=1 uv run --locked pytest 
 - Qdrant
 - RabbitMQ
 - Redis
-- MinIO
+- SeaweedFS
 - LLM providers
 
 ### Worker Layer
@@ -260,7 +283,7 @@ APP_ENV=testing RUN_POSTGRES_TESTS=1 RUN_STORAGE_TESTS=1 uv run --locked pytest 
 - Повторная индексация.
 - Контроль версий документов.
 
-Оригинальные файлы хранятся в MinIO, метаданные и статусы — в PostgreSQL.
+Оригинальные файлы хранятся в SeaweedFS, метаданные и статусы — в PostgreSQL.
 
 ### 5.3. Document Ingestion Pipeline
 
@@ -269,7 +292,7 @@ APP_ENV=testing RUN_POSTGRES_TESTS=1 RUN_STORAGE_TESTS=1 uv run --locked pytest 
 Последовательность:
 
 1. Получение документа через API.
-2. Сохранение файла в MinIO.
+2. Сохранение файла в SeaweedFS.
 3. Создание записи документа в PostgreSQL.
 4. Публикация задачи в RabbitMQ.
 5. Получение задачи Worker-процессом.
@@ -530,7 +553,7 @@ enterprise-rag-platform/
 
 ### Phase 2 — Document Management
 - Модели и миграции.
-- MinIO.
+- SeaweedFS.
 - Загрузка и хранение файлов.
 - API управления документами.
 

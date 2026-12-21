@@ -29,7 +29,7 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
             stack.push_async_callback(engine.dispose)
             factory = async_sessionmaker(engine, expire_on_commit=False)
 
-            storage = DocumentStorage(config.minio) if config.minio else None
+            storage = DocumentStorage(config.s3) if config.s3 else None
             if storage:
                 stack.callback(storage.close)
             app.state.storage = storage

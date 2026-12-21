@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Port = Annotated[int, Field(ge=1, le=65535)]
@@ -17,14 +17,13 @@ class DatabaseSettings(BaseModel):
     name: NonEmpty
 
 
-class MinioSettings(BaseModel):
+class S3Settings(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True, frozen=True)
 
-    endpoint: NonEmpty
+    endpoint_url: AnyHttpUrl
     access_key: SecretStr = Field(min_length=3)
     secret_key: SecretStr = Field(min_length=8)
     bucket: NonEmpty = "documents"
-    secure: bool = True
 
 
 class Settings(BaseSettings):
@@ -39,7 +38,7 @@ class Settings(BaseSettings):
     )
 
     db: DatabaseSettings
-    minio: MinioSettings | None = None
+    s3: S3Settings | None = None
     app_env: Literal["development", "testing", "production"] = "development"
     api_port: Port = 8000
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
