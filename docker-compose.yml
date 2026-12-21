@@ -69,6 +69,46 @@ services:
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic "$$topic" --partitions 3 --replication-factor 1
         done
 
+  qdrant:
+    profiles: [vectors]
+    image: qdrant/qdrant:v1.15.5
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/6333; printf 'GET /readyz HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3; grep -q '^HTTP/.* 200' <&3"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  embeddings:
+    profiles: [vectors]
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+    command:
+      - --model-id
+      - ${EMBEDDING_MODEL:-intfloat/multilingual-e5-small}
+      - --revision
+      - ${EMBEDDING_REVISION:-main}
+      - --pooling
+      - mean
+      - --max-batch-tokens
+      - "8192"
+      - --max-client-batch-size
+      - "16"
+      - --max-concurrent-requests
+      - "32"
+    ports:
+      - "127.0.0.1:8081:80"
+    volumes:
+      - embedding_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:80/health"]
+      interval: 5s
+      timeout: 4s
+      start_period: 5m
+      retries: 12
+
   backend:
     image: docwatcher-backend:dev
     pull_policy: never
@@ -82,6 +122,17 @@ services:
       postgres:
         condition: service_healthy
     environment: &app-env
+      QDRANT_TIMEOUT: ${QDRANT_TIMEOUT:-30}
+      EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-120}
+      CACHE_LIMIT: ${CACHE_LIMIT:-4096}
+      INDEXER_POLL_SECONDS: ${INDEXER_POLL_SECONDS:-5}
+      INDEXER_RECONCILE_SECONDS: ${INDEXER_RECONCILE_SECONDS:-900}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-docwatcher_e5_v1}
+      EMBEDDING_URL: http://embeddings:80
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-intfloat/multilingual-e5-small}
+      EMBEDDING_REVISION: ${EMBEDDING_REVISION:-main}
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-8}
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       INGESTION_TIMEOUT: ${INGESTION_TIMEOUT:-120}
       PARSER_MEMORY_MB: ${PARSER_MEMORY_MB:-512}
@@ -136,7 +187,21 @@ services:
     <<: *background
     command: ["python", "-m", "docwatcher.ingestion", "worker"]
 
+  indexer:
+    <<: *background
+    profiles: [vectors]
+    command: ["python", "-m", "docwatcher.indexing"]
+    depends_on:
+      backend:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      embeddings:
+        condition: service_healthy
+
 volumes:
+  embedding_data:
+  qdrant_data:
   kafka_data:
   seaweedfs_data:
   postgres_data:
