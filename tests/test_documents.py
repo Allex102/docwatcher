@@ -7,7 +7,8 @@ from httpx import ASGITransport, AsyncClient
 
 from docwatcher.config import Settings
 from docwatcher.documents.enums import ValidationSize
-from docwatcher.documents.validation import FileTooLarge, InvalidFile, inspect_file
+from docwatcher.documents.validation import inspect_file
+from docwatcher.exceptions import FileTooLarge, InvalidFile
 from docwatcher.main import create_app
 
 

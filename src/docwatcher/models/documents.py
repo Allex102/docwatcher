@@ -19,7 +19,7 @@ from .base import Base, Record
 
 
 class PendingUpload(Base):
-    """Таблица для защиты на случай ошибок или сбоев при не сработавшей транзакции PostgreSQL/S3"""
+    """Ключ объекта до фиксации версии или завершения очистки."""
 
     __tablename__ = "pending_uploads"
 

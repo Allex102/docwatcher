@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from docwatcher.models.documents import VersionStatus
+from docwatcher.documents.enums import VersionStatus
 
 
 class Version(BaseModel):

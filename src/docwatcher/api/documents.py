@@ -21,8 +21,8 @@ Service = Annotated[DocumentService, Depends(get_document_service)]
     "",
     status_code=201,
     response_model=Version,
-    description="Загрузка файла",
-    summary="Файл(добавление)",
+    description="Создаёт документ и его первую версию из PDF, DOCX или TXT размером до 20 МиБ.",
+    summary="Загрузить документ",
 )
 async def upload(file: UploadFile, service: Service) -> DocumentVersion:
     return await service.upload(file.filename or "", file.file)
@@ -32,14 +32,19 @@ async def upload(file: UploadFile, service: Service) -> DocumentVersion:
     "/{document_id}/versions",
     status_code=201,
     response_model=Version,
-    description="Добавить новую версию файла",
-    summary="Файл(новая версия)",
+    description="Сохраняет новый оригинал и присваивает ему следующий номер версии.",
+    summary="Загрузить новую версию",
 )
 async def add_version(document_id: UUID, file: UploadFile, service: Service) -> DocumentVersion:
     return await service.upload(file.filename or "", file.file, document_id)
 
 
-@router.get("", response_model=list[Summary], description="Получить файлы", summary="Файлы")
+@router.get(
+    "",
+    response_model=list[Summary],
+    summary="Получить список документов",
+    description="Возвращает документы владельца от новых к старым.",
+)
 async def documents(
     service: Service,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -48,7 +53,11 @@ async def documents(
     return await service.list_documents(limit, offset)
 
 
-@router.get("/{document_id}", description="Детальная информация файла", summary="Файл(детали)")
+@router.get(
+    "/{document_id}",
+    summary="Получить информацию о документе",
+    description="Возвращает документ и его версии, начиная с последней.",
+)
 async def details(document_id: UUID, service: Service) -> Details:
     doc, versions = await service.details(document_id)
     return Details(
@@ -63,8 +72,8 @@ async def details(document_id: UUID, service: Service) -> Details:
     "/{document_id}/versions/{version}/download",
     response_class=Response,
     responses={200: {"content": {"application/octet-stream": {}}}},
-    description="Загрузка файла",
-    summary="Файл(загрузка)",
+    description="Проверяет размер и SHA-256 файла перед выдачей.",
+    summary="Скачать оригинал версии",
 )
 async def download(
     document_id: UUID, version: Annotated[int, Path(ge=1, le=2147483647)], service: Service
@@ -82,7 +91,10 @@ async def download(
 
 
 @router.delete(
-    "/{document_id}", status_code=204, description="Удаление файла", summary="Файл(удаление)"
+    "/{document_id}",
+    status_code=204,
+    description="Скрывает документ и удаляет оригиналы всех версий. После ошибки 503 повторите запрос.",
+    summary="Удалить документ",
 )
 async def delete_document(document_id: UUID, service: Service) -> None:
     await service.delete(document_id)

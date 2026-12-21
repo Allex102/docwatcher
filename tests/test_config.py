@@ -60,3 +60,14 @@ def test_invalid_settings(name: str, value: str, monkeypatch: pytest.MonkeyPatch
     with pytest.raises(ValidationError) as error:
         Settings()
     assert "example@%:/value" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "name", ["S3_CONNECT_TIMEOUT", "S3_READ_TIMEOUT", "S3_MAX_POOL_CONNECTIONS"]
+)
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_s3_limits_must_be_positive(name: str, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError) as error:
+        Settings(_env_file="env.example")
+    assert error.value.errors()[0]["loc"] == ("s3", name.removeprefix("S3_").lower())

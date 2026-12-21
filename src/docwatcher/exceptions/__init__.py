@@ -1,8 +1,9 @@
-from .base import AppError, DatabaseUnavailable, StorageUnavailable
+from .base import AppError, BucketNotFound, DatabaseUnavailable, StorageUnavailable
 from .documents import DocumentNotFound, FileTooLarge, Forbidden, InvalidFile
 
 __all__ = [
     "AppError",
+    "BucketNotFound",
     "DatabaseUnavailable",
     "DocumentNotFound",
     "FileTooLarge",

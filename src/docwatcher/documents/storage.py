@@ -8,7 +8,7 @@ from botocore.session import get_session
 
 from docwatcher.config import S3Settings
 from docwatcher.documents.enums import ValidationSize
-from docwatcher.exceptions.base import StorageUnavailable
+from docwatcher.exceptions import BucketNotFound, StorageUnavailable
 
 
 class DocumentStorage:
@@ -77,18 +77,10 @@ class DocumentStorage:
 
     def remove(self, key: str) -> None:
         try:
-            self.client.delete_object(
-                Bucket=self.bucket,
-                Key=key,
-            )
-        except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") in {
-                "NoSuchBucket",
-                "NoSuchKey",
-            }:
-                return
-
-            raise StorageUnavailable from exc
-
-        except (BotoCoreError, OSError) as exc:
+            self.client.delete_object(Bucket=self.bucket, Key=key)
+        except self.client.exceptions.NoSuchKey:
+            return
+        except self.client.exceptions.NoSuchBucket as exc:
+            raise BucketNotFound from exc
+        except (BotoCoreError, ClientError, OSError) as exc:
             raise StorageUnavailable from exc

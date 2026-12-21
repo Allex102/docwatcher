@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -7,18 +8,19 @@ from datetime import timedelta
 from hashlib import sha256
 from threading import Event
 from typing import BinaryIO
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, func, text, update
+from sqlalchemy import delete, func, select, text, update
 
 from docwatcher.config import Settings
 from docwatcher.documents.recovery import recover_uploads
 from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.service import DocumentService
-from docwatcher.documents.storage import DocumentStorage, StorageUnavailable
+from docwatcher.documents.storage import DocumentStorage
+from docwatcher.exceptions import StorageUnavailable
 from docwatcher.main import create_app
 from docwatcher.models import Document, DocumentVersion, Membership, Tenant, User
 from docwatcher.models.documents import PendingUpload
@@ -38,6 +40,7 @@ class Scenario:
     storage: DocumentStorage
     object_keys: Callable[[], list[str]]
     other_headers: dict[str, str]
+    peer_headers: dict[str, str]
 
 
 def fail(*args: object) -> None:
@@ -52,7 +55,7 @@ async def scenario() -> AsyncIterator[Scenario]:
     app = create_app(
         config.model_copy(update={"s3": config.s3.model_copy(update={"bucket": bucket})})
     )
-    tenant, other, user = uuid4(), uuid4(), uuid4()
+    tenant, other, user, peer = uuid4(), uuid4(), uuid4(), uuid4()
     headers = {"X-Tenant-ID": str(tenant), "X-User-ID": str(user)}
     async with app.router.lifespan_context(app):
         factory = app.state.session_factory
@@ -64,8 +67,10 @@ async def scenario() -> AsyncIterator[Scenario]:
 
         async with factory.begin() as session:
             session.add_all([Tenant(id=t, name="test") for t in (tenant, other)])
-            session.add(User(id=user, email=f"{user}@example.org", password_hash="!"))
+            for uid in (user, peer):
+                session.add(User(id=uid, email=f"{uid}@example.org", password_hash="!"))
             await session.flush()
+            session.add(Membership(tenant_id=tenant, user_id=peer, role="owner"))
             session.add_all(
                 [Membership(tenant_id=t, user_id=user, role="owner") for t in (tenant, other)]
             )
@@ -74,13 +79,20 @@ async def scenario() -> AsyncIterator[Scenario]:
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test", headers=headers
             ) as client:
-                yield Scenario(app, client, storage, object_keys, {"X-Tenant-ID": str(other)})
+                yield Scenario(
+                    app,
+                    client,
+                    storage,
+                    object_keys,
+                    {"X-Tenant-ID": str(other)},
+                    {"X-User-ID": str(peer)},
+                )
         finally:
             async with factory.begin() as session:
                 await session.execute(delete(PendingUpload).where(PendingUpload.bucket == bucket))
                 for model in (DocumentVersion, Document, Membership):
                     await session.execute(delete(model).where(model.tenant_id.in_([tenant, other])))
-                await session.execute(delete(User).where(User.id == user))
+                await session.execute(delete(User).where(User.id.in_([user, peer])))
                 await session.execute(delete(Tenant).where(Tenant.id.in_([tenant, other])))
             try:
                 for key in object_keys():
@@ -271,3 +283,68 @@ async def test_parallel_tenant_uploads(scenario: Scenario) -> None:
     other_docs = await client.get(path, headers=scenario.other_headers)
     assert [doc["id"] for doc in other_docs.json()] == [other_id]
     assert len(scenario.object_keys()) == 3
+
+
+async def test_same_tenant_other_owner(scenario: Scenario) -> None:
+    client, peer = scenario.client, scenario.peer_headers
+    created = await client.post(path, files=files)
+    url = f"{path}/{created.json()['document_id']}"
+    assert (await client.get(path, headers=peer)).json() == []
+    assert (await client.get(url, headers=peer)).status_code == 404
+    assert (await client.get(url + "/versions/1/download", headers=peer)).status_code == 404
+    assert (await client.post(url + "/versions", files=files, headers=peer)).status_code == 404
+    assert (await client.delete(url, headers=peer)).status_code == 404
+    assert (await client.get(url + "/versions/1/download")).content == b"hello"
+    assert len(scenario.object_keys()) == 1
+
+
+async def test_delete_missing_bucket_preserves_metadata(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = scenario.client
+    created = await client.post(path, files=files)
+    doc_id = UUID(created.json()["document_id"])
+    url = f"{path}/{doc_id}"
+    with monkeypatch.context() as patch:
+        patch.setattr(scenario.storage, "bucket", f"missing-{uuid4().hex}")
+        response = await client.delete(url)
+        assert response.status_code == 503
+        assert response.json()["code"] == "storage_unavailable"
+
+    async with scenario.app.state.session_factory() as session:
+        doc = await session.get(Document, doc_id)
+        assert doc and doc.deleting
+        key = await session.scalar(
+            select(DocumentVersion.object_key).where(DocumentVersion.document_id == doc_id)
+        )
+        assert key and scenario.object_keys() == [key]
+    assert (await client.delete(url)).status_code == 204
+    assert not scenario.object_keys()
+
+
+async def test_recovery_before_bucket_creation(scenario: Scenario) -> None:
+    storage = scenario.storage
+    factory = scenario.app.state.session_factory
+    assert not storage.bucket_exists()
+    async with factory.begin() as session:
+        session.add(
+            PendingUpload(
+                bucket=storage.bucket,
+                object_key="never-uploaded",
+                created_at=func.now() - timedelta(hours=2),
+            )
+        )
+
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "docwatcher.documents.recovery",
+        env={**os.environ, "S3_BUCKET": storage.bucket},
+        stdout=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+    assert process.returncode == 0
+    assert b"Stale uploads: 1 (dry run)" in stdout
+    assert await recover_uploads(factory, storage, apply=True) == 1
+    assert await recover_uploads(factory, storage, apply=False) == 0
+    assert not storage.bucket_exists()

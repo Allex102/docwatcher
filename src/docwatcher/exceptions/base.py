@@ -16,3 +16,7 @@ class StorageUnavailable(AppError):
     status_code = 503
     code = "storage_unavailable"
     detail = "Document storage unavailable"
+
+
+class BucketNotFound(StorageUnavailable):
+    """S3 reported that the configured bucket does not exist."""

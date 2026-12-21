@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from docwatcher.exceptions import StorageUnavailable
 from docwatcher.main import create_app
 from docwatcher.middleware.request_logging import logger
 
@@ -48,8 +49,6 @@ async def test_health_checks(connected: bool, level: int, caplog: pytest.LogCapt
 
 @pytest.mark.parametrize("state", ["ready", "offline", "fresh", "missing"])
 async def test_storage_readiness(state: str) -> None:
-    from docwatcher.documents.storage import StorageUnavailable
-
     app = create_app()
     connection = AsyncMock()
     connection.scalar.return_value = None if state == "fresh" else "known-version"

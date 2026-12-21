@@ -3,8 +3,8 @@ from uuid import UUID
 
 from fastapi import Header, Request
 
-from docwatcher.documents.repository import Forbidden
 from docwatcher.documents.service import DocumentService
+from docwatcher.exceptions import Forbidden
 
 
 async def get_document_service(
