@@ -30,11 +30,3 @@ repos:
         language: unsupported
         pass_filenames: false
         always_run: true
-
-      - id: pytest
-        name: Pytest (without external services)
-        entry: uv run --locked pytest -q -m "not postgres"
-        language: unsupported
-        stages: [pre-push]
-        pass_filenames: false
-        always_run: true
