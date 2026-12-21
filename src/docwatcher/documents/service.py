@@ -8,6 +8,7 @@ from anyio import to_thread
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from docwatcher.config import Settings
 from docwatcher.documents.recovery import discard_upload
 from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.storage import DocumentStorage
@@ -15,6 +16,7 @@ from docwatcher.documents.validation import inspect_file
 from docwatcher.exceptions.base import StorageUnavailable
 from docwatcher.models import Document, DocumentVersion, IngestionEvent
 from docwatcher.models.documents import PendingUpload
+from docwatcher.models.indexing import retire
 
 
 class DocumentService:
@@ -24,11 +26,13 @@ class DocumentService:
         storage: DocumentStorage | None,
         tenant: UUID,
         owner: UUID,
+        settings: Settings,
     ):
         self.factory = factory
         self.storage = storage
         self.tenant = tenant
         self.owner = owner
+        self.settings = settings
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[DocumentRepository]:
@@ -112,7 +116,10 @@ class DocumentService:
         async with self.transaction() as repo:
             doc = await repo.get(doc_id, lock=True, deleting=True)
             doc.deleting = True
-            keys = [version.object_key for version in await repo.versions(doc)]
+            versions = await repo.versions(doc)
+            for version in versions:
+                await retire(repo.session, version.id)
+            keys = [version.object_key for version in versions]
         for key in keys:
             await to_thread.run_sync(self.storage.remove, key)
         async with self.transaction() as repo:
@@ -124,3 +131,9 @@ class DocumentService:
             raise StorageUnavailable
         async with self.transaction() as repo:
             return await repo.reprocess(doc_id, number, self.storage.bucket)
+
+    async def reindex(self, doc_id: UUID) -> int:
+        if not self.storage:
+            raise StorageUnavailable
+        async with self.transaction() as repo:
+            return await repo.reindex(doc_id, self.storage.bucket, self.settings)

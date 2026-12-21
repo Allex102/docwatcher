@@ -47,7 +47,10 @@ async def test_ingestion_stack() -> None:
                 async with asyncio.timeout(45):
                     while True:
                         versions = (await client.get(url)).json()["versions"]
-                        if [v["status"] for v in versions] == ["failed", "chunked"]:
+                        if versions[0]["status"] == "failed" and versions[1]["status"] in {
+                            "chunked",
+                            "indexed",
+                        }:
                             break
                         await asyncio.sleep(0.25)
                 assert versions[1]["chunk_count"] == 2
@@ -77,13 +80,23 @@ async def test_ingestion_stack() -> None:
                                 "error_code": "extraction_failed",
                             }
                             break
-                queued = await client.post(url + "/versions/1/reprocess")
+                async with asyncio.timeout(60):
+                    while True:
+                        queued = await client.post(url + "/versions/1/reprocess")
+                        if queued.status_code != 409:
+                            break
+                        assert (await client.get(url)).json()["versions"][1]["status"] in {
+                            "embedding",
+                            "indexed",
+                            "chunked",
+                        }
+                        await asyncio.sleep(0.25)
                 assert queued.status_code == 202
                 assert queued.json()["status"] == "pending"
                 async with asyncio.timeout(45):
                     while True:
                         versions = (await client.get(url)).json()["versions"]
-                        if versions[1]["status"] == "chunked":
+                        if versions[1]["status"] in {"chunked", "embedding", "indexed"}:
                             break
                         await asyncio.sleep(0.25)
                 assert len(versions) == 2 and versions[1]["chunk_count"] == 2
