@@ -1,5 +1,4 @@
 from datetime import datetime
-from enum import StrEnum
 from uuid import UUID
 
 from sqlalchemy import (
@@ -14,21 +13,13 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from docwatcher.documents.enums import VersionStatus
+
 from .base import Base, Record
 
 
-class VersionStatus(StrEnum):
-    UPLOADED = "uploaded"
-    PENDING = "pending"
-    PROCESSING = "processing"
-    CHUNKING = "chunking"
-    EMBEDDING = "embedding"
-    INDEXED = "indexed"
-    FAILED = "failed"
-
-
 class PendingUpload(Base):
-    """Durable intent until the version commits or cleanup succeeds."""
+    """Таблица для защиты на случай ошибок или сбоев при не сработавшей транзакции PostgreSQL/S3"""
 
     __tablename__ = "pending_uploads"
 

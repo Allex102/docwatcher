@@ -12,7 +12,8 @@ from uuid import uuid4
 from fastapi import Request, Response
 from starlette.middleware.base import RequestResponseEndpoint
 
-from docwatcher.exceptions.base import AppError, error_response
+from docwatcher.exceptions.base import AppError
+from docwatcher.exceptions.handler import error_response
 
 logger = logging.getLogger("docwatcher.requests")
 
@@ -46,7 +47,6 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
     try:
         response = await call_next(request)
     except Exception as exc:  # noqa: BLE001 - final HTTP error boundary
-        # Do not log exception messages, source lines or local variables.
         frames = extract_tb(exc.__traceback__, limit=-8)
         if frames:
             diagnostics["error_location"] = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}"
@@ -58,7 +58,7 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
         request.state.error_type = type(exc).__name__
         response = error_response(request, 500, AppError.code, AppError.detail)
 
-    # Starlette's body limiter can send a plain 413 outside the exception handlers.
+    # Starlette лимитер может выбросить исключение за пределами хэндлера, перехватываем
     if response.status_code == 413 and response.headers.get("content-type", "").startswith(
         "text/plain"
     ):

@@ -6,14 +6,15 @@ from fastapi import APIRouter, Request
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from docwatcher.documents.storage import StorageUnavailable
-from docwatcher.exceptions.base import DatabaseUnavailable
+from docwatcher.exceptions.base import DatabaseUnavailable, StorageUnavailable
 from docwatcher.models import DocumentVersion
 
 router = APIRouter(
     prefix="/health",
     tags=["Health"],
 )
+
+"""Проверка работоспособности"""
 
 
 @router.get("")
@@ -36,7 +37,7 @@ async def ready(request: Request) -> dict[str, str]:
         try:
             async with asyncio.timeout(3):
                 exists = await to_thread.run_sync(storage.bucket_exists, abandon_on_cancel=True)
-                # A fresh installation creates the bucket on its first upload.
+                # При первом запуске создаст хранилище
                 if not exists:
                     async with request.app.state.engine.connect() as connection:
                         if await connection.scalar(select(DocumentVersion.id).limit(1)) is not None:

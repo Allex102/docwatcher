@@ -3,21 +3,9 @@ from uuid import UUID
 from sqlalchemy import Select, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from docwatcher.exceptions.base import AppError
+from docwatcher.exceptions import DocumentNotFound, Forbidden
 from docwatcher.models import Document, DocumentVersion, Membership
 from docwatcher.models.documents import PendingUpload
-
-
-class Forbidden(AppError):
-    status_code = 403
-    code = "forbidden"
-    detail = "Access denied"
-
-
-class DocumentNotFound(AppError):
-    status_code = 404
-    code = "document_not_found"
-    detail = "Document not found"
 
 
 class DocumentRepository:

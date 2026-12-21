@@ -15,7 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, func, text, update
 
 from docwatcher.config import Settings
-from docwatcher.documents.cleanup import recover_uploads
+from docwatcher.documents.recovery import recover_uploads
 from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.service import DocumentService
 from docwatcher.documents.storage import DocumentStorage, StorageUnavailable

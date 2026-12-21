@@ -1,67 +1,45 @@
-from datetime import datetime
 from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response, UploadFile
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Depends, Path, Query, Response, UploadFile
 
-from docwatcher.documents.files import MAX_BYTES
-from docwatcher.documents.repository import Forbidden
+from docwatcher.dependencies import get_document_service
+from docwatcher.documents.enums import ValidationSize
 from docwatcher.documents.service import DocumentService
 from docwatcher.models import Document, DocumentVersion
-from docwatcher.models.documents import VersionStatus
+from docwatcher.schemas import Details, Summary, Version
 
 router = APIRouter(
-    prefix="/api/v1/documents", tags=["documents"], max_body_size=MAX_BYTES + 1024 * 1024
+    prefix="/api/v1/documents", tags=["documents"], max_body_size=ValidationSize.MAX_BODY_SIZE
 )
 
-
-class Version(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-    document_id: UUID
-    version: int
-    filename: str
-    size_bytes: int
-    content_hash: str
-    status: VersionStatus
-    created_at: datetime
+Service = Annotated[DocumentService, Depends(get_document_service)]
 
 
-class Summary(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-    id: UUID
-    title: str
-    created_at: datetime
-
-
-class Details(Summary):
-    versions: list[Version]
-
-
-async def local_service(
-    request: Request, x_tenant_id: Annotated[UUID, Header()], x_user_id: Annotated[UUID, Header()]
-) -> DocumentService:
-    state = request.app.state
-    if state.settings.app_env not in {"development", "testing"}:
-        raise Forbidden
-    return DocumentService(state.session_factory, state.storage, x_tenant_id, x_user_id)
-
-
-Service = Annotated[DocumentService, Depends(local_service)]
-
-
-@router.post("", status_code=201, response_model=Version)
+@router.post(
+    "",
+    status_code=201,
+    response_model=Version,
+    description="Загрузка файла",
+    summary="Файл(добавление)",
+)
 async def upload(file: UploadFile, service: Service) -> DocumentVersion:
     return await service.upload(file.filename or "", file.file)
 
 
-@router.post("/{document_id}/versions", status_code=201, response_model=Version)
+@router.post(
+    "/{document_id}/versions",
+    status_code=201,
+    response_model=Version,
+    description="Добавить новую версию файла",
+    summary="Файл(новая версия)",
+)
 async def add_version(document_id: UUID, file: UploadFile, service: Service) -> DocumentVersion:
     return await service.upload(file.filename or "", file.file, document_id)
 
 
-@router.get("", response_model=list[Summary])
+@router.get("", response_model=list[Summary], description="Получить файлы", summary="Файлы")
 async def documents(
     service: Service,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -70,7 +48,7 @@ async def documents(
     return await service.list_documents(limit, offset)
 
 
-@router.get("/{document_id}")
+@router.get("/{document_id}", description="Детальная информация файла", summary="Файл(детали)")
 async def details(document_id: UUID, service: Service) -> Details:
     doc, versions = await service.details(document_id)
     return Details(
@@ -85,6 +63,8 @@ async def details(document_id: UUID, service: Service) -> Details:
     "/{document_id}/versions/{version}/download",
     response_class=Response,
     responses={200: {"content": {"application/octet-stream": {}}}},
+    description="Загрузка файла",
+    summary="Файл(загрузка)",
 )
 async def download(
     document_id: UUID, version: Annotated[int, Path(ge=1, le=2147483647)], service: Service
@@ -101,6 +81,8 @@ async def download(
     )
 
 
-@router.delete("/{document_id}", status_code=204)
+@router.delete(
+    "/{document_id}", status_code=204, description="Удаление файла", summary="Файл(удаление)"
+)
 async def delete_document(document_id: UUID, service: Service) -> None:
     await service.delete(document_id)

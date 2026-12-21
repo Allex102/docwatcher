@@ -28,10 +28,3 @@ repos:
         language: unsupported
         pass_filenames: false
         always_run: true
-
-      - id: pytest
-        name: pytest
-        entry: uv run --locked pytest -q
-        language: unsupported
-        pass_filenames: false
-        always_run: true

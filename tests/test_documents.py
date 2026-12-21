@@ -6,7 +6,8 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from docwatcher.config import Settings
-from docwatcher.documents.files import MAX_BYTES, FileTooLarge, InvalidFile, inspect_file
+from docwatcher.documents.enums import ValidationSize
+from docwatcher.documents.validation import FileTooLarge, InvalidFile, inspect_file
 from docwatcher.main import create_app
 
 
@@ -32,7 +33,7 @@ def test_bad_files(name: str, content: bytes) -> None:
 
 def test_file_limit() -> None:
     with pytest.raises(FileTooLarge):
-        inspect_file("a.txt", BytesIO(b"x" * (MAX_BYTES + 1)))
+        inspect_file("a.txt", BytesIO(b"x" * (ValidationSize.MAX_BYTES + 1)))
 
 
 def test_supported_files() -> None:
@@ -74,7 +75,10 @@ def test_bad_docx_xml(xml: str) -> None:
 
 def test_utf8_crosses_buffer_boundary_at_size_limit() -> None:
     data = b"x" * (256 * 1024 - 1) + "я".encode()
-    assert inspect_file("файл.txt", BytesIO(data.ljust(MAX_BYTES))).size == MAX_BYTES
+    assert (
+        inspect_file("файл.txt", BytesIO(data.ljust(ValidationSize.MAX_BYTES))).size
+        == ValidationSize.MAX_BYTES
+    )
 
 
 async def test_multipart_limit_before_upload() -> None:
@@ -83,7 +87,7 @@ async def test_multipart_limit_before_upload() -> None:
     ) as client:
         response = await client.post(
             "/api/v1/documents",
-            files={"file": ("big.txt", b"x" * (MAX_BYTES + 1024 * 1024))},
+            files={"file": ("big.txt", b"x" * (ValidationSize.MAX_BYTES + 1024 * 1024))},
         )
         assert response.status_code == 413
         assert response.json()["request_id"] == response.headers["X-Request-ID"]

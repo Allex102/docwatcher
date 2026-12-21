@@ -8,10 +8,11 @@ from anyio import to_thread
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from docwatcher.documents.cleanup import discard_upload
-from docwatcher.documents.files import inspect_file
+from docwatcher.documents.recovery import discard_upload
 from docwatcher.documents.repository import DocumentRepository
-from docwatcher.documents.storage import DocumentStorage, StorageUnavailable
+from docwatcher.documents.storage import DocumentStorage
+from docwatcher.documents.validation import inspect_file
+from docwatcher.exceptions.base import StorageUnavailable
 from docwatcher.models import Document, DocumentVersion
 from docwatcher.models.documents import PendingUpload
 

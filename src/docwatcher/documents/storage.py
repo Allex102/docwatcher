@@ -7,20 +7,14 @@ from botocore.exceptions import BotoCoreError, ClientError
 from botocore.session import get_session
 
 from docwatcher.config import S3Settings
-from docwatcher.documents.files import MAX_BYTES
-from docwatcher.exceptions.base import AppError
-
-
-class StorageUnavailable(AppError):
-    status_code = 503
-    code = "storage_unavailable"
-    detail = "Document storage unavailable"
+from docwatcher.documents.enums import ValidationSize
+from docwatcher.exceptions.base import StorageUnavailable
 
 
 class DocumentStorage:
     def __init__(self, config: S3Settings):
         self.bucket = config.bucket
-        # SeaweedFS uses explicit credentials, independent of the host AWS profile.
+
         session = get_session({"profile": (None, None, None, None)})
         self.client = boto3.Session(botocore_session=session).client(
             "s3",
@@ -31,8 +25,9 @@ class DocumentStorage:
             config=Config(
                 signature_version="s3v4",
                 s3={"addressing_style": "path"},
-                connect_timeout=3,
-                read_timeout=30,
+                connect_timeout=config.connect_timeout,
+                read_timeout=config.read_timeout,
+                max_pool_connections=config.max_pool_connections,
                 retries={"total_max_attempts": 1},
             ),
         )
@@ -56,7 +51,7 @@ class DocumentStorage:
             try:
                 self.client.create_bucket(Bucket=self.bucket)
             except self.client.exceptions.BucketAlreadyOwnedByYou:
-                pass  # Another upload created the bucket first.
+                pass
 
     def put(self, key: str, stream: BinaryIO, size: int) -> None:
         try:
@@ -66,7 +61,7 @@ class DocumentStorage:
             raise StorageUnavailable from exc
 
     def read(self, key: str, size: int, digest: str) -> bytes:
-        if not 0 < size <= MAX_BYTES:
+        if not 0 < size <= ValidationSize.MAX_BYTES:
             raise StorageUnavailable
         try:
             response = self.client.get_object(Bucket=self.bucket, Key=key)
@@ -82,6 +77,18 @@ class DocumentStorage:
 
     def remove(self, key: str) -> None:
         try:
-            self.client.delete_object(Bucket=self.bucket, Key=key)
-        except (BotoCoreError, ClientError, OSError) as exc:
+            self.client.delete_object(
+                Bucket=self.bucket,
+                Key=key,
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in {
+                "NoSuchBucket",
+                "NoSuchKey",
+            }:
+                return
+
+            raise StorageUnavailable from exc
+
+        except (BotoCoreError, OSError) as exc:
             raise StorageUnavailable from exc

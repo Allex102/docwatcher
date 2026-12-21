@@ -1,35 +1,15 @@
 import codecs
 import re
 import zlib
-from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO
 from xml.parsers import expat
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
-from docwatcher.exceptions.base import AppError
-
-MAX_BYTES = 20 * 1024 * 1024
-
-
-class InvalidFile(AppError):
-    status_code = 422
-    code = "invalid_file"
-    detail = "Expected a non-empty PDF, DOCX or UTF-8 TXT file"
-
-
-class FileTooLarge(AppError):
-    status_code = 413
-    code = "file_too_large"
-    detail = "Maximum file size is 20 MiB"
-
-
-@dataclass(frozen=True)
-class FileInfo:
-    name: str
-    size: int
-    digest: str
+from docwatcher.documents.enums import ValidationSize
+from docwatcher.dto import FileInfo
+from docwatcher.exceptions.documents import FileTooLarge, InvalidFile
 
 
 def _check_pdf(stream: BinaryIO, size: int) -> None:
@@ -92,7 +72,7 @@ def inspect_file(name: str, stream: BinaryIO) -> FileInfo:
         raise InvalidFile
     stream.seek(0, 2)
     size = stream.tell()
-    if size > MAX_BYTES:
+    if size > ValidationSize.MAX_BYTES:
         raise FileTooLarge
     if not size:
         raise InvalidFile

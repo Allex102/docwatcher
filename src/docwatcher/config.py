@@ -23,6 +23,9 @@ class S3Settings(BaseModel):
     endpoint_url: AnyHttpUrl
     access_key: SecretStr = Field(min_length=3)
     secret_key: SecretStr = Field(min_length=8)
+    connect_timeout: int = 3
+    read_timeout: int = 30
+    max_pool_connections: int = 10
     bucket: NonEmpty = "documents"
 
 

@@ -1,4 +1,4 @@
-"""Recover S3 uploads interrupted before the version was committed."""
+"""Восстановление упавших транзакций в хранилище S3"""
 
 import asyncio
 from argparse import ArgumentParser
@@ -11,13 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.models.documents import PendingUpload
 
+"""Отмена загрузки на случай сбоя"""
+
 
 async def discard_upload(
     factory: async_sessionmaker[AsyncSession], storage: DocumentStorage, key: str
 ) -> None:
     match = (PendingUpload.bucket == storage.bucket, PendingUpload.object_key == key)
-    # This UPDATE and the finalizer's DELETE serialize on the same row. If COMMIT
-    # succeeded but its response was lost, there is no intent left to claim.
+    # Защита от состояния гонки, если прошел коммит и соединение потеряно, удаляем.
     async with factory.begin() as session:
         claimed = await session.scalar(
             update(PendingUpload)
@@ -32,9 +33,13 @@ async def discard_upload(
         await session.execute(delete(PendingUpload).where(*match))
 
 
+"""Восстановление загрузки"""
+
+
 async def recover_uploads(
     factory: async_sessionmaker[AsyncSession], storage: DocumentStorage, *, apply: bool
 ) -> int:
+    # Взят интервал в час на случай запущенной загрузки
     async with factory() as session:
         keys = list(
             await session.scalars(
