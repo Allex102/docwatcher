@@ -31,7 +31,7 @@ def _pages(filename: str, data: bytes) -> Iterator[Page]:
     match Path(filename).suffix.lower():
         case ".pdf":
             reader = PdfReader(BytesIO(data))
-            if reader.is_encrypted or len(reader.pages) > ChunkVars.MAX_CHUNKS:
+            if reader.is_encrypted or len(reader.pages) > ChunkVars.MAX_PDF_PAGES:
                 raise ExtractionError
             for number, page in enumerate(reader.pages, start=1):
                 yield Page(number, page.extract_text())
@@ -63,6 +63,7 @@ def extract(filename: str, data: bytes) -> list[Page]:
 
 def split_pages(version_id: UUID, pages: list[Page], size: int, overlap: int) -> list[Chunk]:
     chunks: list[Chunk] = []
+    total = 0
 
     if size <= 0 or not 0 <= overlap < size:
         raise ValueError("Invalid chunk size or overlap")
@@ -72,7 +73,8 @@ def split_pages(version_id: UUID, pages: list[Page], size: int, overlap: int) ->
             end = min(start + size, len(page.text))
             content = page.text[start:end]
             if content.strip():
-                if len(chunks) >= ChunkVars.MAX_CHUNKS:
+                total += len(content)
+                if len(chunks) >= ChunkVars.MAX_CHUNKS or total > ChunkVars.MAX_CHUNK_CHARS:
                     raise ExtractionError
                 digest = sha256(content.encode()).hexdigest()
                 identity = uuid5(version_id, f"{page.number}:{start}:{end}:{digest}")

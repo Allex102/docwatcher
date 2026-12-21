@@ -23,3 +23,9 @@ class DocumentNotFound(AppError):
     status_code = 404
     code = "document_not_found"
     detail = "Document not found"
+
+
+class IngestionConflict(AppError):
+    status_code = 409
+    code = "ingestion_conflict"
+    detail = "Version is not ready for reprocessing"

@@ -22,6 +22,10 @@ class IngestionEvent(Base):
     version_id: Mapped[UUID] = mapped_column(
         ForeignKey("document_versions.id", ondelete="CASCADE"), primary_key=True
     )
+    # Initial deliveries (including events from before the migration) have no run_id.
+    run_id: Mapped[UUID | None]
+    lease_id: Mapped[UUID | None]
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     bucket: Mapped[str]
     attempt: Mapped[int] = mapped_column(server_default="1")
     available_at: Mapped[datetime] = mapped_column(
@@ -36,6 +40,14 @@ Index(
     IngestionEvent.bucket,
     IngestionEvent.available_at,
     postgresql_where=IngestionEvent.published_at.is_(None),
+)
+
+
+Index(
+    "ix_ingestion_published",
+    IngestionEvent.bucket,
+    IngestionEvent.published_at,
+    postgresql_where=IngestionEvent.published_at.is_not(None) & IngestionEvent.dead.is_(False),
 )
 
 

@@ -1,5 +1,5 @@
 from .base import AppError, BucketNotFound, DatabaseUnavailable, ExtractionError, StorageUnavailable
-from .documents import DocumentNotFound, FileTooLarge, Forbidden, InvalidFile
+from .documents import DocumentNotFound, FileTooLarge, Forbidden, IngestionConflict, InvalidFile
 
 __all__ = [
     "AppError",
@@ -9,6 +9,7 @@ __all__ = [
     "ExtractionError",
     "FileTooLarge",
     "Forbidden",
+    "IngestionConflict",
     "InvalidFile",
     "StorageUnavailable",
 ]

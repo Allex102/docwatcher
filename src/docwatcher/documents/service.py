@@ -118,3 +118,9 @@ class DocumentService:
         async with self.transaction() as repo:
             doc = await repo.get(doc_id, lock=True, deleting=True)
             await repo.purge(doc)
+
+    async def reprocess(self, doc_id: UUID, number: int) -> DocumentVersion:
+        if not self.storage:
+            raise StorageUnavailable
+        async with self.transaction() as repo:
+            return await repo.reprocess(doc_id, number, self.storage.bucket)

@@ -1,17 +1,6 @@
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from docwatcher.models import DocumentVersion, IngestionEvent
-
-
-@dataclass
-class Job:
-    session: AsyncSession
-    event: IngestionEvent
-    version: DocumentVersion
-
 
 @dataclass(frozen=True)
 class Page:

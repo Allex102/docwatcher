@@ -1,4 +1,4 @@
 from .documents import FileInfo
-from .ingestion import Chunk, Job, Page
+from .ingestion import Chunk, Page
 
-__all__ = ["Chunk", "FileInfo", "Job", "Page"]
+__all__ = ["Chunk", "FileInfo", "Page"]

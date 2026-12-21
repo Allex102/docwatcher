@@ -50,6 +50,8 @@ class Settings(BaseSettings):
 
     db: DatabaseSettings
     kafka_bootstrap_servers: NonEmpty = "127.0.0.1:9092"
+    ingestion_timeout: int = Field(default=120, ge=1, le=1800)
+    parser_memory_mb: int = Field(default=512, ge=128, le=8192)
     chunk_size: int = Field(default=1000, ge=1, le=8192)
     chunk_overlap: int = Field(default=150, ge=0)
     s3: S3Settings | None = None

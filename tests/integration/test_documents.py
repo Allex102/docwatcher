@@ -21,7 +21,8 @@ from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.service import DocumentService
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.exceptions import StorageUnavailable
-from docwatcher.ingestion.pipeline import Message, process, publish_batch
+from docwatcher.ingestion.outbox import publish_batch, recover
+from docwatcher.ingestion.pipeline import process
 from docwatcher.main import create_app
 from docwatcher.models import (
     Document,
@@ -33,6 +34,7 @@ from docwatcher.models import (
     User,
 )
 from docwatcher.models.documents import PendingUpload
+from docwatcher.schemas import Message
 
 pytestmark = [
     pytest.mark.postgres,
@@ -453,3 +455,163 @@ async def test_delete_while_processing(scenario: Scenario, monkeypatch: pytest.M
     async with factory() as session:
         assert await session.get(IngestionEvent, version_id) is None
         assert await session.get(DocumentVersion, version_id) is None
+
+
+async def test_publisher_leases_and_recovery(scenario: Scenario) -> None:
+    factory = scenario.app.state.session_factory
+    bucket = scenario.storage.bucket
+    assert (await scenario.client.post(path, files=files)).status_code == 201
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def slow_send(message: Message) -> None:
+        assert await publish_batch(factory, bucket, send) == 0
+        # Simulate the death of the publisher, leaving an unacknowledged lease.
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await publish_batch(factory, bucket, slow_send)
+    assert await publish_batch(factory, bucket, send) == 0
+    async with factory.begin() as session:
+        await session.execute(
+            update(IngestionEvent)
+            .where(IngestionEvent.bucket == bucket)
+            .values(lease_until=func.now() - timedelta(seconds=1))
+        )
+    assert await publish_batch(factory, bucket, send) == 1
+    assert await recover(factory, bucket) == 0
+    async with factory.begin() as session:
+        await session.execute(
+            update(IngestionEvent)
+            .where(IngestionEvent.bucket == bucket)
+            .values(published_at=func.now() - timedelta(days=14))
+        )
+    assert await recover(factory, "other-bucket") == 0
+    assert await recover(factory, bucket) == 1
+    assert await publish_batch(factory, bucket, send) == 0
+    assert await recover(factory, bucket, apply=True) == 1
+    assert await recover(factory, bucket, apply=True) == 0
+    assert await publish_batch(factory, bucket, send) == 1
+    assert sent[0] == sent[1]
+
+
+async def test_worker_lease_fences_abandoned_result(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = scenario.app.state.session_factory
+    storage = scenario.storage
+    settings = scenario.app.state.settings
+    created = await scenario.client.post(path, files=files)
+    url = f"{path}/{created.json()['document_id']}"
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    assert await publish_batch(factory, storage.bucket, send) == 1
+    started, resume = Event(), Event()
+    read = storage.read
+
+    def slow(*args) -> bytes:
+        started.set()
+        assert resume.wait(20)
+        return read(*args)
+
+    monkeypatch.setattr(storage, "read", slow)
+    task = asyncio.create_task(process(factory, storage, settings, sent[0]))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        await process(factory, storage, settings, sent[0])
+        assert await recover(factory, storage.bucket, apply=True) == 0
+        async with factory.begin() as session:
+            await session.execute(
+                update(IngestionEvent)
+                .where(IngestionEvent.bucket == storage.bucket)
+                .values(lease_until=func.now() - timedelta(seconds=1))
+            )
+        assert await recover(factory, storage.bucket, apply=True) == 1
+    finally:
+        resume.set()
+        await task
+    assert (await scenario.client.get(url)).json()["versions"][0]["status"] == "pending"
+    assert await publish_batch(factory, storage.bucket, send) == 1
+    await process(factory, storage, settings, sent[-1])
+    assert (await scenario.client.get(url)).json()["versions"][0]["status"] == "chunked"
+
+
+async def test_reprocess_version(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
+    factory = scenario.app.state.session_factory
+    client, storage = scenario.client, scenario.storage
+    settings = scenario.app.state.settings
+    created = await client.post(path, files=files)
+    url = f"{path}/{created.json()['document_id']}"
+    route = url + "/versions/1/reprocess"
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    assert (await client.post(route, headers=scenario.peer_headers)).status_code == 404
+    assert (await client.post(route, headers=scenario.other_headers)).status_code == 404
+    assert (await client.post(route)).status_code == 409
+    assert await publish_batch(factory, storage.bucket, send) == 1
+    await process(factory, storage, settings, sent[0])
+    responses = await asyncio.gather(client.post(route), client.post(route))
+    assert sorted(r.status_code for r in responses) == [202, 409]
+    await process(factory, storage, settings, sent[0])
+    assert await publish_batch(factory, storage.bucket, send) == 1
+    assert sent[-1].run_id is not None
+
+    async def timeout(*args: object) -> None:
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr("docwatcher.ingestion.pipeline.parse", timeout)
+        await process(factory, storage, settings, sent[-1])
+    version = (await client.get(url)).json()["versions"][0]
+    assert version["error_code"] == "ingestion_timeout" and version["chunk_count"] == 1
+    assert (await client.post(route)).status_code == 409
+    assert await publish_batch(factory, storage.bucket, send) == 1
+    assert sent[-1].error_code == "ingestion_timeout"
+    assert (await client.post(route)).status_code == 202
+    assert await publish_batch(factory, storage.bucket, send) == 1
+    assert sent[-1].run_id != sent[1].run_id
+    await process(
+        factory,
+        storage,
+        settings.model_copy(update={"chunk_size": 3, "chunk_overlap": 0}),
+        sent[-1],
+    )
+    versions = (await client.get(url)).json()["versions"]
+    assert len(versions) == 1 and versions[0]["chunk_count"] == 2
+    async with factory() as session:
+        chunks = await session.scalars(
+            select(DocumentChunk.content)
+            .where(DocumentChunk.document_id == UUID(versions[0]["document_id"]))
+            .order_by(DocumentChunk.chunk_index)
+        )
+        assert list(chunks) == ["hel", "lo"]
+    assert len(scenario.object_keys()) == 1
+
+
+async def test_reprocess_phase_two_version(scenario: Scenario) -> None:
+    created = await scenario.client.post(path, files=files)
+    url = f"{path}/{created.json()['document_id']}"
+    factory = scenario.app.state.session_factory
+    async with factory.begin() as session:
+        # Legacy versions have status uploaded and no outbox entry.
+        await session.execute(
+            delete(IngestionEvent).where(IngestionEvent.bucket == scenario.storage.bucket)
+        )
+    assert (await scenario.client.post(url + "/versions/2/reprocess")).status_code == 404
+    response = await scenario.client.post(url + "/versions/1/reprocess")
+    assert response.status_code == 202
+    assert response.json()["version"] == 1
+    assert response.json()["status"] == "pending"
+    async with factory() as session:
+        event = await session.scalar(
+            select(IngestionEvent).where(IngestionEvent.bucket == scenario.storage.bucket)
+        )
+        assert event.run_id is not None and not event.dead

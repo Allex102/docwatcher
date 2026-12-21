@@ -83,6 +83,8 @@ services:
         condition: service_healthy
     environment: &app-env
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      INGESTION_TIMEOUT: ${INGESTION_TIMEOUT:-120}
+      PARSER_MEMORY_MB: ${PARSER_MEMORY_MB:-512}
       CHUNK_SIZE: ${CHUNK_SIZE:-1000}
       CHUNK_OVERLAP: ${CHUNK_OVERLAP:-150}
       S3_ENDPOINT_URL: http://seaweedfs:8333

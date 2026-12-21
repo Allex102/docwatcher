@@ -1,141 +1,120 @@
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+import json
+import logging
 from datetime import timedelta
 from pathlib import Path
 from random import uniform
+from time import monotonic
+from uuid import uuid4
 
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import delete, func
 
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.documents.storage import DocumentStorage
-from docwatcher.dto import Job
-from docwatcher.exceptions import StorageUnavailable
-from docwatcher.ingestion.enums import KafkaVars
-from docwatcher.ingestion.text import ExtractionError, extract, split_pages
-from docwatcher.models import Document, DocumentChunk, DocumentVersion, IngestionEvent
-from docwatcher.schemas.ingestion import Message
+from docwatcher.exceptions import ExtractionError, StorageUnavailable
+from docwatcher.ingestion.enums import RetryPolicy
+from docwatcher.ingestion.outbox import Factory, lock_job
+from docwatcher.ingestion.parser import parse
+from docwatcher.models import DocumentChunk
+from docwatcher.schemas import Message
 
-Factory = async_sessionmaker[AsyncSession]
-
-
-"""Блокируем задачу"""
+logger = logging.getLogger("docwatcher.ingestion")
 
 
-@asynccontextmanager
-async def lock_job(factory: Factory, bucket: str, message: Message) -> AsyncIterator[Job | None]:
-    async with factory.begin() as session:
-        row = (
-            await session.execute(
-                select(IngestionEvent, DocumentVersion)
-                .join(DocumentVersion, DocumentVersion.id == IngestionEvent.version_id)
-                .join(Document, Document.id == DocumentVersion.document_id)
-                .where(
-                    IngestionEvent.version_id == message.version_id,
-                    IngestionEvent.bucket == bucket,
-                    IngestionEvent.attempt == message.attempt,
-                    IngestionEvent.dead.is_(message.error_code is not None),
-                    IngestionEvent.available_at <= func.now(),
-                    Document.deleting.is_(False),
-                )
-                .with_for_update()
-            )
-        ).one_or_none()
-        yield Job(session, row[0], row[1]) if row else None
-
-
-"""Выполнение списка джобов"""
-
-
-async def publish_batch(
-    factory: Factory, bucket: str, send: Callable[[Message], Awaitable[None]]
-) -> int:
-    async with factory() as session:
-        rows = (
-            await session.execute(
-                select(IngestionEvent, DocumentVersion.error_code)
-                .join(DocumentVersion, DocumentVersion.id == IngestionEvent.version_id)
-                .join(Document, Document.id == DocumentVersion.document_id)
-                .where(
-                    IngestionEvent.bucket == bucket,
-                    IngestionEvent.published_at.is_(None),
-                    IngestionEvent.available_at <= func.now(),
-                    Document.deleting.is_(False),
-                )
-                .order_by(IngestionEvent.available_at)
-                .limit(50)
-            )
-        ).all()
-    for event, error in rows:
-        message = Message(
-            version_id=event.version_id,
-            attempt=event.attempt,
-            error_code=error if event.dead else None,
-        )
-        await send(message)
-
-        async with lock_job(factory, bucket, message) as job:
-            if job:
-                current, version = job.event, job.version
-                current.published_at = func.now()
-                if version.status == VersionStatus.UPLOADED:
-                    version.status = VersionStatus.PENDING
-    return len(rows)
+def retry_delay(attempt: int) -> timedelta:
+    base = 2**attempt
+    return timedelta(seconds=min(60, base + uniform(0, base * 0.2)))
 
 
 async def process(
     factory: Factory, storage: DocumentStorage, settings: Settings, message: Message
 ) -> None:
+    started = monotonic()
+    result = "interrupted"
+    try:
+        result = await _process(factory, storage, settings, message)
+    finally:
+        logger.info(
+            json.dumps(
+                {
+                    "event": "ingestion",
+                    "version_id": str(message.version_id),
+                    "attempt": message.attempt,
+                    "result": result,
+                    "duration_ms": round((monotonic() - started) * 1000),
+                }
+            )
+        )
+
+
+async def _process(
+    factory: Factory, storage: DocumentStorage, settings: Settings, message: Message
+) -> str:
     if message.error_code is not None:
         raise ValueError("Unexpected dead letter")
+    lease = uuid4()
     async with lock_job(factory, storage.bucket, message) as job:
         if not job:
-            return
+            return "skipped"
+        job.event.published_at = func.now()
+        job.event.lease_id = lease
+        job.event.lease_until = func.now() + timedelta(seconds=settings.ingestion_timeout + 60)
         version = job.version
         version.status = VersionStatus.PROCESSING
         version.error_code = None
 
-    try:
-        data = await asyncio.to_thread(
-            storage.read, version.object_key, version.size_bytes, version.content_hash
-        )
-        pages = await asyncio.to_thread(extract, version.filename, data)
-        async with lock_job(factory, storage.bucket, message) as job:
-            if not job:
-                return
-            job.version.status = VersionStatus.CHUNKING
-        chunks = await asyncio.to_thread(
-            split_pages, version.id, pages, settings.chunk_size, settings.chunk_overlap
-        )
-    except (StorageUnavailable, ExtractionError) as exc:
-        async with lock_job(factory, storage.bucket, message) as job:
-            if not job:
-                return
-            event, version = job.event, job.version
-            retry = isinstance(exc, StorageUnavailable) and event.attempt < KafkaVars.MAX_ATTEMPTS
-            version.error_code = (
-                "storage_unavailable"
-                if isinstance(exc, StorageUnavailable)
-                else "extraction_failed"
-            )
-            event.published_at = None
-            delay = min(60, 2**event.attempt)
-            delay += uniform(0, delay * 0.2)
-            if retry:
-                event.available_at = func.now() + timedelta(seconds=delay)
-                event.attempt += 1
-                version.status = VersionStatus.PENDING
-            else:
-                event.dead = True
-                version.status = VersionStatus.FAILED
-        return
+    async def start_chunking() -> bool:
+        async with lock_job(factory, storage.bucket, message, lease) as current:
+            if not current:
+                return False
+            current.version.status = VersionStatus.CHUNKING
+            return True
 
-    async with lock_job(factory, storage.bucket, message) as job:
+    try:
+        async with asyncio.timeout(settings.ingestion_timeout):
+            data = await asyncio.to_thread(
+                storage.read, version.object_key, version.size_bytes, version.content_hash
+            )
+            chunks = await parse(
+                data, Path(version.filename).suffix.lower(), version.id, settings, start_chunking
+            )
+            if chunks is None:
+                return "skipped"
+    except (StorageUnavailable, ExtractionError, TimeoutError) as exc:
+        async with lock_job(factory, storage.bucket, message, lease) as job:
+            if not job:
+                return "skipped"
+            event, version = job.event, job.version
+            job.release()
+            event.published_at = None
+            if isinstance(exc, StorageUnavailable):
+                version.error_code = "storage_unavailable"
+                if event.attempt < RetryPolicy.MAX_ATTEMPTS:
+                    event.available_at = func.now() + retry_delay(event.attempt)
+                    event.attempt += 1
+                    version.status = VersionStatus.PENDING
+                    return "retry"
+            elif isinstance(exc, TimeoutError):
+                version.error_code = "ingestion_timeout"
+            else:
+                version.error_code = "extraction_failed"
+            event.dead = True
+            version.status = VersionStatus.FAILED
+            return version.error_code
+
+    async with lock_job(factory, storage.bucket, message, lease) as job:
         if not job:
-            return
+            return "skipped"
         event, version = job.event, job.version
+        if version.chunk_count:
+            await job.session.execute(
+                delete(DocumentChunk).where(
+                    DocumentChunk.tenant_id == version.tenant_id,
+                    DocumentChunk.document_id == version.document_id,
+                    DocumentChunk.version == version.version,
+                )
+            )
         job.session.add_all(
             [
                 DocumentChunk(
@@ -162,3 +141,4 @@ async def process(
         version.chunk_count = len(chunks)
         version.status = VersionStatus.CHUNKED
         await job.session.delete(event)
+    return "chunked"
