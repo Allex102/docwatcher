@@ -76,6 +76,11 @@ services:
       - "127.0.0.1:6333:6333"
     volumes:
       - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/6333; printf 'GET /readyz HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3; grep -q '^HTTP/.* 200' <&3"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
 
   embeddings:
     profiles: [vectors]
@@ -97,6 +102,12 @@ services:
       - "127.0.0.1:8081:80"
     volumes:
       - embedding_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:80/health"]
+      interval: 5s
+      timeout: 4s
+      start_period: 5m
+      retries: 12
 
   backend:
     image: docwatcher-backend:dev
@@ -111,6 +122,11 @@ services:
       postgres:
         condition: service_healthy
     environment: &app-env
+      QDRANT_TIMEOUT: ${QDRANT_TIMEOUT:-30}
+      EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-120}
+      CACHE_LIMIT: ${CACHE_LIMIT:-4096}
+      INDEXER_POLL_SECONDS: ${INDEXER_POLL_SECONDS:-5}
+      INDEXER_RECONCILE_SECONDS: ${INDEXER_RECONCILE_SECONDS:-900}
       QDRANT_URL: http://qdrant:6333
       QDRANT_COLLECTION: ${QDRANT_COLLECTION:-docwatcher_e5_v1}
       EMBEDDING_URL: http://embeddings:80
@@ -179,9 +195,9 @@ services:
       backend:
         condition: service_healthy
       qdrant:
-        condition: service_started
+        condition: service_healthy
       embeddings:
-        condition: service_started
+        condition: service_healthy
 
 volumes:
   embedding_data:

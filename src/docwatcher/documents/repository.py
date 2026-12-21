@@ -1,13 +1,14 @@
 from uuid import UUID, uuid4
 
-from sqlalchemy import Select, delete, select
+from sqlalchemy import Select, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.exceptions import DocumentNotFound, Forbidden, IngestionConflict
 from docwatcher.models import Document, DocumentVersion, IngestionEvent, Membership
 from docwatcher.models.documents import PendingUpload
-from docwatcher.models.indexing import VectorJob, enqueue
+from docwatcher.models.indexing import enqueue, lock_key, suspend
 
 
 class DocumentRepository:
@@ -106,29 +107,33 @@ class DocumentRepository:
                 raise IngestionConflict
             await self.session.delete(event)
             await self.session.flush()
-        await self.session.execute(delete(VectorJob).where(VectorJob.version_id == version.id))
+        await suspend(self.session, version.id)
         version.status = VersionStatus.PENDING
         version.error_code = None
         await self.save(IngestionEvent(version_id=version.id, bucket=bucket, run_id=uuid4()))
         return version
 
-    async def reindex(self, doc_id: UUID, bucket: str) -> int:
+    async def reindex(self, doc_id: UUID, bucket: str, settings: Settings) -> int:
         doc = await self.get(doc_id, lock=True)
         versions = [v for v in await self.versions(doc) if v.chunk_count]
-        if not versions or any(
-            not (
-                v.status
-                in {
-                    VersionStatus.CHUNKED,
-                    VersionStatus.INDEXED,
-                }
-                or (v.status == VersionStatus.FAILED and v.error_code == "indexing_failed")
-            )
-            for v in versions
-        ):
+        if not versions:
+            raise IngestionConflict
+        for version in versions:
+            if version.status in {VersionStatus.CHUNKED, VersionStatus.INDEXED}:
+                continue
+            if version.status == VersionStatus.FAILED and version.error_code in {
+                "indexing_failed",
+                "indexing_configuration",
+            }:
+                continue
+            # A crashed worker may have left EMBEDDING in a retired collection.
+            if version.status == VersionStatus.EMBEDDING and await self.session.scalar(
+                select(func.pg_try_advisory_xact_lock(lock_key(version.id)))
+            ):
+                continue
             raise IngestionConflict
         for version in versions:
             version.status = VersionStatus.CHUNKED
             version.error_code = None
-            await enqueue(self.session, version, bucket)
+            await enqueue(self.session, version, bucket, settings)
         return len(versions)

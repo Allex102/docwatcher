@@ -13,4 +13,6 @@ async def get_document_service(
     state = request.app.state
     if state.settings.app_env not in {"development", "testing"}:
         raise Forbidden
-    return DocumentService(state.session_factory, state.storage, x_tenant_id, x_user_id)
+    return DocumentService(
+        state.session_factory, state.storage, x_tenant_id, x_user_id, state.settings
+    )

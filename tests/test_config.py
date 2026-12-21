@@ -53,6 +53,11 @@ def test_settings_precedence_and_secret_masking(
         ("API_PORT", "0"),
         ("APP_ENV", "invalid"),
         ("LOG_LEVEL", "verbose"),
+        ("CACHE_LIMIT", "0"),
+        ("QDRANT_TIMEOUT", "-1"),
+        ("EMBEDDING_TIMEOUT", "0"),
+        ("INDEXER_POLL_SECONDS", "0"),
+        ("INDEXER_RECONCILE_SECONDS", "-1"),
     ],
 )
 def test_invalid_settings(name: str, value: str, monkeypatch: pytest.MonkeyPatch) -> None:

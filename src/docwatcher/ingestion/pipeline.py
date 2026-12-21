@@ -141,6 +141,6 @@ async def _process(
         )
         version.chunk_count = len(chunks)
         version.status = VersionStatus.CHUNKED
-        await enqueue(job.session, version, storage.bucket)
+        await enqueue(job.session, version, storage.bucket, settings)
         await job.session.delete(event)
     return "chunked"

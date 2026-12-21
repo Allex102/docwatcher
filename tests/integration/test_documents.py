@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
 from threading import Event
-from typing import BinaryIO
+from typing import Any, BinaryIO
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from docwatcher.config import Settings
 from docwatcher.documents.recovery import recover_uploads
@@ -21,6 +22,10 @@ from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.service import DocumentService
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.exceptions import StorageUnavailable
+from docwatcher.indexing import worker
+from docwatcher.indexing.embeddings import TEI, Embeddings
+from docwatcher.indexing.qdrant import Qdrant, match
+from docwatcher.indexing.reconcile import reconcile
 from docwatcher.ingestion.outbox import publish_batch, recover
 from docwatcher.ingestion.pipeline import process
 from docwatcher.main import create_app
@@ -32,6 +37,7 @@ from docwatcher.models import (
     Membership,
     Tenant,
     User,
+    VectorCollection,
     VectorJob,
 )
 from docwatcher.models.documents import PendingUpload
@@ -103,6 +109,11 @@ async def scenario() -> AsyncIterator[Scenario]:
             async with factory.begin() as session:
                 await session.execute(delete(PendingUpload).where(PendingUpload.bucket == bucket))
                 await session.execute(delete(VectorJob).where(VectorJob.bucket == bucket))
+                await session.execute(
+                    delete(VectorCollection).where(
+                        VectorCollection.collection.in_([bucket, bucket + "-new"])
+                    )
+                )
                 for model in (DocumentVersion, Document, Membership):
                     await session.execute(delete(model).where(model.tenant_id.in_([tenant, other])))
                 await session.execute(delete(User).where(User.id.in_([user, peer])))
@@ -622,12 +633,11 @@ async def test_reprocess_phase_two_version(scenario: Scenario) -> None:
 async def test_vector_job_recovery_and_concurrent_delete(scenario: Scenario) -> None:
     import httpx
 
-    from docwatcher.indexing.embeddings import Embeddings
-    from docwatcher.indexing.qdrant import Qdrant
     from docwatcher.indexing.worker import run_once
 
     state = scenario.app.state
     factory, storage = state.session_factory, scenario.storage
+    state.settings = state.settings.model_copy(update={"qdrant_collection": storage.bucket})
     response = await scenario.client.post(path, files=files)
     url = f"{path}/{response.json()['document_id']}"
     assert (await scenario.client.post(url + "/reindex")).status_code == 409
@@ -645,16 +655,20 @@ async def test_vector_job_recovery_and_concurrent_delete(scenario: Scenario) -> 
     assert (await scenario.client.post(url + "/reindex")).status_code == 202
 
     class Model:
-        version = "fixture"
+        version = state.settings.model_version
 
         async def encode(self, texts: list[str]) -> list[list[float]]:
             return [[1.0] * 384 for _ in texts]
 
     started, resume = asyncio.Event(), asyncio.Event()
     calls = []
+    deny_cleanup = False
 
     async def respond(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
+        if deny_cleanup:
+            assert request.url.path.endswith("/points/delete")
+            return httpx.Response(403)
         if len(calls) == 1:
             return httpx.Response(503)
         if request.method == "GET":
@@ -666,7 +680,7 @@ async def test_vector_job_recovery_and_concurrent_delete(scenario: Scenario) -> 
                     }
                 },
             )
-        if request.method == "PUT":
+        if request.method == "PUT" and request.url.path.endswith("/points"):
             started.set()
             await resume.wait()
         return httpx.Response(200, json={"result": {"status": "completed"}})
@@ -674,7 +688,12 @@ async def test_vector_job_recovery_and_concurrent_delete(scenario: Scenario) -> 
     async with httpx.AsyncClient(
         base_url="http://test", transport=httpx.MockTransport(respond)
     ) as client:
-        args = (state.engine, storage.bucket, Embeddings(Model(), 8), Qdrant(client, "test"))
+        args = (
+            state.engine,
+            storage.bucket,
+            Embeddings(Model(), 8),
+            Qdrant(client, state.settings.qdrant_collection),
+        )
         assert await run_once(*args)
         version = (await scenario.client.get(url)).json()["versions"][0]
         assert version["status"] == "chunked" and version["error_code"] == "indexing_unavailable"
@@ -693,6 +712,151 @@ async def test_vector_job_recovery_and_concurrent_delete(scenario: Scenario) -> 
         finally:
             resume.set()
             await task
+        deny_cleanup = True
+        assert await run_once(*args)
+        async with factory.begin() as session:
+            job = await session.scalar(select(VectorJob).where(VectorJob.bucket == storage.bucket))
+            assert job and job.cleanup and job.attempt == 1 and job.available_at is not None
+            await session.execute(
+                update(VectorJob)
+                .where(VectorJob.bucket == storage.bucket)
+                .values(available_at=func.now())
+            )
+        deny_cleanup = False
         assert await run_once(*args)
         assert calls[-1].endswith("/points/delete")
         assert not await run_once(*args)
+
+
+@pytest.fixture
+async def vector_document(scenario: Scenario) -> AsyncIterator[tuple[str, Embeddings, Qdrant]]:
+    state = scenario.app.state
+    config: Settings = state.settings
+    bucket = scenario.storage.bucket
+    state.settings = config.model_copy(update={"qdrant_collection": bucket})
+    response = await scenario.client.post(path, files=files)
+    url = f"{path}/{response.json()['document_id']}"
+
+    async def consume(message: Message) -> None:
+        await process(state.session_factory, scenario.storage, state.settings, message)
+
+    await publish_batch(state.session_factory, bucket, consume)
+    async with (
+        AsyncClient(
+            base_url=str(config.embedding_url), trust_env=False, timeout=config.embedding_timeout
+        ) as tei,
+        AsyncClient(
+            base_url=str(config.qdrant_url), trust_env=False, timeout=config.qdrant_timeout
+        ) as db,
+    ):
+        embed = Embeddings(TEI(tei, config.embedding_model, config.embedding_revision), 8)
+        try:
+            yield url, embed, Qdrant(db, bucket)
+        finally:
+            targets = (bucket, bucket + "-new")
+            for target in targets:
+                response = await db.delete(f"/collections/{target}")
+                assert response.status_code in {200, 404}
+
+
+@pytest.mark.skipif(os.getenv("RUN_VECTOR_TESTS") != "1", reason="Requires vectors profile")
+@pytest.mark.parametrize("during_write", [False, True])
+async def test_vector_lost_connection_during_delete(
+    scenario: Scenario,
+    vector_document: tuple[str, Embeddings, Qdrant],
+    monkeypatch: pytest.MonkeyPatch,
+    during_write: bool,
+) -> None:
+    url, embed, store = vector_document
+    engine = scenario.app.state.engine
+    bucket = scenario.storage.bucket
+    start = worker._start
+    connections: list[AsyncConnection] = []
+
+    async def capture(
+        conn: AsyncConnection, version_id: UUID, collection: str, bucket: str
+    ) -> VectorJob | None:
+        connections.append(conn)
+        return await start(conn, version_id, collection, bucket)
+
+    async def lose_lock() -> None:
+        await connections[0].invalidate()
+        assert (await scenario.client.delete(url)).status_code == 204
+        # A second worker has already cleaned the original destination.
+        assert await worker.run_once(engine, bucket, embed, store.target(bucket + "-new"))
+
+    encode, upsert = embed.encode, store.upsert
+    written = []
+
+    async def slow_encode(texts: list[str]) -> list[list[float]]:
+        if not during_write:
+            await lose_lock()
+        return await encode(texts)
+
+    async def slow_write(
+        job: VectorJob, chunks: list[DocumentChunk], vectors: list[list[float]], model: str
+    ) -> None:
+        written.append(job.run_id)
+        if during_write:
+            await lose_lock()
+        await upsert(job, chunks, vectors, model)
+
+    monkeypatch.setattr(worker, "_start", capture)
+    monkeypatch.setattr(embed, "encode", slow_encode)
+    monkeypatch.setattr(store, "upsert", slow_write)
+    assert await worker.run_once(engine, bucket, embed, store)
+    assert bool(written) == during_write
+    assert not [point async for page in store.pages(bucket) for point in page]
+    assert not await worker.run_once(engine, bucket, embed, store)
+
+
+@pytest.mark.skipif(os.getenv("RUN_VECTOR_TESTS") != "1", reason="Requires vectors profile")
+async def test_vector_repair_and_collection_switch(
+    scenario: Scenario,
+    vector_document: tuple[str, Embeddings, Qdrant],
+) -> None:
+    url, embed, store = vector_document
+    state = scenario.app.state
+    bucket = scenario.storage.bucket
+
+    async def points(target: Qdrant) -> list[dict[str, Any]]:
+        return [point async for page in target.pages(bucket) for point in page]
+
+    assert await worker.run_once(state.engine, bucket, embed, store)
+    (first,) = await points(store)
+    assert await reconcile(state.engine, bucket, store) == (0, 0)
+    await store.delete({"must": [match("bucket", bucket)]})
+    assert await reconcile(state.engine, bucket, store) == (0, 1)
+    assert await worker.run_once(state.engine, bucket, embed, store)
+    (repaired,) = await points(store)
+    assert first["id"] == repaired["id"]
+    assert first["payload"]["run_id"] != repaired["payload"]["run_id"]
+
+    # Simulate the old worker exiting after marking this version EMBEDDING.
+    assert (await scenario.client.post(url + "/reindex")).status_code == 202
+    async with state.engine.connect() as conn:
+        assert await worker._start(
+            conn, UUID(first["payload"]["version_id"]), store.collection, bucket
+        )
+    new = store.target(bucket + "-new")
+    state.settings = state.settings.model_copy(update={"qdrant_collection": new.collection})
+    assert (await scenario.client.post(url + "/reindex")).status_code == 202
+    assert await worker.run_once(state.engine, bucket, embed, new)
+    assert len(await points(new)) == len(await points(store)) == 1
+    assert await worker.run_once(state.engine, bucket, embed, new)
+    assert not await points(store)
+    assert len(await points(new)) == 1
+
+    # A delayed write to the retired collection must be swept even after a crash.
+    response = await store.client.put(
+        f"{store.path}/points?wait=true",
+        json={
+            "points": [
+                {**first, "vector": [1.0] * 384, "payload": {**first["payload"], "bucket": bucket}}
+            ]
+        },
+    )
+    response.raise_for_status()
+    assert await reconcile(state.engine, bucket, new) == (1, 0)
+    assert not await points(store)
+    assert len(await points(new)) == 1

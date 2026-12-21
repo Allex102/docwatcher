@@ -38,7 +38,7 @@ vectors:
 
 test-vectors:
 	docker compose exec backend alembic current --check-heads
-	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 backend pytest -p no:cacheprovider tests/integration/test_vectors.py
+	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_STORAGE_TESTS=1 backend pytest -p no:cacheprovider tests/integration -k test_vector
 
 lint:
 	docker compose exec backend ruff check src tests alembic/env.py

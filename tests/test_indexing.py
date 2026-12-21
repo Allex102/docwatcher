@@ -13,7 +13,7 @@ async def test_batch_cache_prefix_and_revision() -> None:
 
     def respond(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        assert body["normalize"] and body["truncate"]
+        assert body["normalize"] and not body["truncate"]
         requests.append(body["inputs"])
         return httpx.Response(200, json=[[3, 4] + [0] * 382 for _ in body["inputs"]])
 
@@ -70,3 +70,90 @@ async def test_incompatible_collection_is_not_recreated() -> None:
     ) as client:
         with pytest.raises(ValueError, match="Incompatible"):
             await Qdrant(client, "test").ensure()
+
+
+async def test_cache_eviction_and_copy() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[[1.0] + [0.0] * 383])
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as client:
+        embed = Embeddings(TEI(client, "test", "v1"), 1, cache_limit=2)
+        first = await embed.encode(["a", "b"])
+        first[0][0] = 0
+        assert (await embed.encode(["a"]))[0][0] == 1
+        await embed.encode(["c"])
+        await embed.encode(["b"])
+        assert (embed.hits, embed.misses, len(embed.cache)) == (1, 4, 2)
+
+
+async def test_long_input_preserves_suffix_and_prefix() -> None:
+    completed = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        inputs = json.loads(request.content)["inputs"]
+        assert not json.loads(request.content)["truncate"]
+        if any(len(part) > 15 for part in inputs):
+            return httpx.Response(413, text="too many tokens")
+        completed.extend(inputs)
+        return httpx.Response(
+            200,
+            json=[
+                [1, 0] + [0] * 382 if "начало" in part else [0, 1] + [0] * 382 for part in inputs
+            ],
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as client:
+        vectors = await Embeddings(TEI(client, "test", "v1"), 2).encode(["начало конец", "я"])
+        assert completed == ["passage: начало", "passage:  конец", "passage: я"]
+        assert vectors[0][:2] == pytest.approx([math.sqrt(0.5)] * 2)
+        assert vectors[1][:2] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "field", ["model_id", "model_sha", "max_input_length", "pooling", "dimension"]
+)
+async def test_live_model_contract(field: str) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/info":
+            return httpx.Response(
+                200,
+                json={
+                    "model_id": "wrong" if field == "model_id" else "test",
+                    "model_sha": "wrong" if field == "model_sha" else "v1",
+                    "model_type": {
+                        "embedding": {"pooling": "cls" if field == "pooling" else "mean"}
+                    },
+                    "max_input_length": 256 if field == "max_input_length" else 512,
+                },
+            )
+        assert field == "dimension"
+        return httpx.Response(200, json=[[1.0] * 768])
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as client:
+        with pytest.raises(ValueError):
+            await TEI(client, "test", "v1").verify(probe=True)
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (401, "indexing_configuration"),
+        (403, "indexing_configuration"),
+        (400, "indexing_failed"),
+        (429, "indexing_unavailable"),
+        (503, "indexing_unavailable"),
+    ],
+)
+def test_failure_classification(status: int, code: str) -> None:
+    from docwatcher.indexing.worker import failure_code
+
+    response = httpx.Response(status, request=httpx.Request("GET", "http://test"))
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        response.raise_for_status()
+    assert failure_code(error.value) == code
