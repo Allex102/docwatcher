@@ -50,6 +50,12 @@ class Settings(BaseSettings):
 
     db: DatabaseSettings
     kafka_bootstrap_servers: NonEmpty = "127.0.0.1:9092"
+    qdrant_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:6333")
+    qdrant_collection: str = Field(default="docwatcher_e5_v1", pattern=r"^[a-zA-Z0-9_-]+$")
+    embedding_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8081")
+    embedding_model: NonEmpty = "intfloat/multilingual-e5-small"
+    embedding_revision: NonEmpty = "main"
+    embedding_batch_size: int = Field(default=8, ge=1, le=16)
     ingestion_timeout: int = Field(default=120, ge=1, le=1800)
     parser_memory_mb: int = Field(default=512, ge=128, le=8192)
     chunk_size: int = Field(default=1000, ge=1, le=8192)

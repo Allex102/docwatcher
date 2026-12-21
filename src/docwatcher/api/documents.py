@@ -111,3 +111,13 @@ async def reprocess(
     document_id: UUID, version: Annotated[int, Path(ge=1, le=2147483647)], service: Service
 ) -> DocumentVersion:
     return await service.reprocess(document_id, version)
+
+
+@router.post(
+    "/{document_id}/reindex",
+    status_code=202,
+    summary="Поставить в очередь индексацию сохранённых фрагментов документа",
+    responses={409: {"description": "Нет готовых фрагментов или обработка ещё не завершена"}},
+)
+async def reindex(document_id: UUID, service: Service) -> dict[str, int]:
+    return {"queued": await service.reindex(document_id)}

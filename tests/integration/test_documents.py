@@ -32,6 +32,7 @@ from docwatcher.models import (
     Membership,
     Tenant,
     User,
+    VectorJob,
 )
 from docwatcher.models.documents import PendingUpload
 from docwatcher.schemas import Message
@@ -101,6 +102,7 @@ async def scenario() -> AsyncIterator[Scenario]:
         finally:
             async with factory.begin() as session:
                 await session.execute(delete(PendingUpload).where(PendingUpload.bucket == bucket))
+                await session.execute(delete(VectorJob).where(VectorJob.bucket == bucket))
                 for model in (DocumentVersion, Document, Membership):
                     await session.execute(delete(model).where(model.tenant_id.in_([tenant, other])))
                 await session.execute(delete(User).where(User.id.in_([user, peer])))
@@ -615,3 +617,82 @@ async def test_reprocess_phase_two_version(scenario: Scenario) -> None:
             select(IngestionEvent).where(IngestionEvent.bucket == scenario.storage.bucket)
         )
         assert event.run_id is not None and not event.dead
+
+
+async def test_vector_job_recovery_and_concurrent_delete(scenario: Scenario) -> None:
+    import httpx
+
+    from docwatcher.indexing.embeddings import Embeddings
+    from docwatcher.indexing.qdrant import Qdrant
+    from docwatcher.indexing.worker import run_once
+
+    state = scenario.app.state
+    factory, storage = state.session_factory, scenario.storage
+    response = await scenario.client.post(path, files=files)
+    url = f"{path}/{response.json()['document_id']}"
+    assert (await scenario.client.post(url + "/reindex")).status_code == 409
+
+    async def consume(message: Message) -> None:
+        await process(factory, storage, state.settings, message)
+
+    await publish_batch(factory, storage.bucket, consume)
+    assert (
+        await scenario.client.post(url + "/reindex", headers=scenario.other_headers)
+    ).status_code == 404
+    assert (
+        await scenario.client.post(url + "/reindex", headers=scenario.peer_headers)
+    ).status_code == 404
+    assert (await scenario.client.post(url + "/reindex")).status_code == 202
+
+    class Model:
+        version = "fixture"
+
+        async def encode(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0] * 384 for _ in texts]
+
+    started, resume = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(503)
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "config": {"params": {"vectors": {"size": 384, "distance": "Cosine"}}}
+                    }
+                },
+            )
+        if request.method == "PUT":
+            started.set()
+            await resume.wait()
+        return httpx.Response(200, json={"result": {"status": "completed"}})
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as client:
+        args = (state.engine, storage.bucket, Embeddings(Model(), 8), Qdrant(client, "test"))
+        assert await run_once(*args)
+        version = (await scenario.client.get(url)).json()["versions"][0]
+        assert version["status"] == "chunked" and version["error_code"] == "indexing_unavailable"
+        async with factory.begin() as session:
+            await session.execute(
+                update(VectorJob)
+                .where(VectorJob.bucket == storage.bucket)
+                .values(available_at=func.now())
+            )
+        task = asyncio.create_task(run_once(*args))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            assert not await run_once(*args)
+            assert (await scenario.client.post(url + "/reindex")).status_code == 409
+            assert (await scenario.client.delete(url)).status_code == 204
+        finally:
+            resume.set()
+            await task
+        assert await run_once(*args)
+        assert calls[-1].endswith("/points/delete")
+        assert not await run_once(*args)

@@ -16,6 +16,8 @@ curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/health/ready
 ```
 
+Для запуска с индексацией используйте `make vectors` вместо стандартного запуска. Подробнее см. раздел [Phase 4](#phase-4--индексация-в-qdrant).
+
 Compose запускает API, PostgreSQL, SeaweedFS, Kafka, publisher и worker. Одноразовый контейнер `kafka-init` создаёт топики и завершается с кодом 0. После проверки готовности `seaweedfs` и `postgres` (PostgreSQL 16) в контейнере `backend` выполняется `entrypoint.sh`. Скрипт проверяет подключение к БД, применяет `alembic upgrade head` и запускает Uvicorn. При ошибке миграции запуск прерывается. Подробности доступны через `docker compose logs backend postgres seaweedfs`.
 
 - Swagger UI доступен по адресу `http://127.0.0.1:8000/docs`. Проверка `/health` показывает состояние API, а `/health/ready` проверяет PostgreSQL и настроенное S3-хранилище.
@@ -36,6 +38,8 @@ Compose запускает API, PostgreSQL, SeaweedFS, Kafka, publisher и worke
 | `make migrate` | Применяет новые миграции без перезапуска приложения. |
 | `make test`, `make lint`, `make format` | Запускают тесты, проверку и форматирование в работающем `backend`. |
 | `make test-integration` | Проверяет PostgreSQL и загрузку, версии и удаление в SeaweedFS на временных данных. |
+| `make vectors` | Запускает стек с профилем `vectors`, включая TEI, Qdrant и indexer. |
+| `make test-vectors` | Проверяет индексацию, повторную запись и удаление векторов на работающем стеке. |
 | `make test-ingestion` | Сквозная проверка обработки и DLQ через работающий API и Kafka. |
 | `make shell`, `make db` | Открывают Bash в `backend` или psql в `postgres`. |
 
@@ -138,6 +142,7 @@ curl -fsS "${headers[@]}" "$url?limit=20&offset=0"
 | `POST /{document_id}/versions` | Следующая версия из поля `file`. |
 | `GET` | Список от новых к старым, параметры `limit` (1–100) и `offset`. |
 | `GET /{document_id}` | Карточка со статусами всех версий, начиная с последней. |
+| `POST /{document_id}/reindex` | Поставить в очередь индексацию сохранённых фрагментов. Возвращает 202 и количество версий в поле `queued`. |
 | `POST /{document_id}/versions/{version}/reprocess` | Повторно обработать сохранённый оригинал. Возвращает 202 и версию в состоянии `pending`. |
 | `GET /{document_id}/versions/{version}/download` | Скачать оригинал версии по её номеру, начиная с 1. При несовпадении размера или SHA-256 возвращается 503. |
 | `DELETE /{document_id}` | Скрывает документ и удаляет оригиналы и записи. После 503 повторите DELETE с тем же ID. |
@@ -178,7 +183,7 @@ make test-ingestion
 
 ### Повторная обработка без повторной загрузки
 
-Владелец может повторно обработать версию в состоянии `chunked`, `failed` или `uploaded` без задания из Phase 2. Например, для первой версии выполните команду ниже.
+Владелец может повторно обработать версию в состоянии `indexed`, `chunked`, `failed` или `uploaded` без задания из Phase 2. Например, для первой версии выполните команду ниже.
 
 ```bash
 curl -fsS -X POST "${headers[@]}" "$url/$document_id/versions/1/reprocess"
@@ -222,13 +227,64 @@ Worker запускает для каждого файла отдельный п
 
 Для работы вне Compose запустите инфраструктуру командой `docker compose up -d postgres seaweedfs kafka kafka-init`, дождитесь успешного завершения `kafka-init` и примените миграции. Рядом с API запустите в отдельных терминалах `uv run --locked python -m docwatcher.ingestion publisher` и `uv run --locked python -m docwatcher.ingestion worker`. Для всех процессов используйте одну БД, один бакет и одинаковые настройки разбиения.
 
+## Phase 4 — индексация в Qdrant
+
+Запустите профиль из корня проекта. При обновлении работающего стека Phase 3 сначала остановите `worker` и `publisher`, чтобы миграция `becf401fd7a1` создала `vector_jobs` до обработки новых версий. После изменений кода перезапускайте также `indexer`.
+
+```bash
+docker compose stop worker publisher
+make vectors
+docker compose exec backend alembic current --check-heads
+docker compose --profile vectors logs --tail 30 embeddings indexer
+curl -fsS http://127.0.0.1:8081/health
+make test-vectors
+```
+
+Команда `make vectors` выполняет `docker compose --profile vectors up --build --wait`. Первый запуск требует доступа к Hugging Face для загрузки весов. Они сохраняются в томе `embedding_data`, а индекс в `qdrant_data`. Готовность API и завершение Compose не гарантируют загрузку модели. Дождитесь ответа 200 от TEI перед тестом. Для работы без интернета можно подключить локальную копию модели с токенизатором и весами safetensors через `compose.override.yaml` и указать `EMBEDDING_MODEL=/data/local-e5` в `.env`.
+
+```yaml
+services:
+  embeddings:
+    volumes:
+      - ./models/multilingual-e5-small:/data/local-e5:ro
+```
+
+Для остановки всего стека используйте `docker compose --profile vectors down`. При обычном запуске без профиля API и Kafka продолжают работать, задания индексации и очистки остаются в PostgreSQL до запуска indexer.
+
+### Жизненный цикл индекса
+
+1. Worker атомарно сохраняет фрагменты и задание версии. Indexer читает очередь своего бакета, блокирует версию через PostgreSQL advisory lock и переводит её из `chunked` в `embedding`. При потере соединения блокировка освобождается. Задачу можно выполнить повторно.
+2. TEI на CPU формирует векторы для текстов с префиксом `passage: `. Для будущих запросов предусмотрен `query: `. Токенизатор E5 обрезает длинный ввод до 512 токенов вместе с префиксом и специальными токенами. Полный текст остаётся в PostgreSQL. В памяти каждого indexer кэшируются до 4096 векторов по модели, ревизии, префиксу и SHA-256 текста.
+3. Indexer проверяет размерность 384 и норму, выполняет upsert по UUID фрагмента с подтверждением записи и удаляет устаревшие точки данной версии по tenant, документу, версии и идентификатору запуска. В Qdrant сохраняются метаданные без исходного текста. После завершения статус становится `indexed`. Запись нескольких пакетов не атомарна. Будущий поиск должен проверять статус и доступ в PostgreSQL.
+4. После временного сбоя задание возвращается в `chunked` с кодом `indexing_unavailable`. Задержка между повторами растёт от 2 секунд до 5 минут. При несовместимой коллекции или некорректных векторах статус становится `failed` с кодом `indexing_failed`. Исправив настройки, повторите индексацию.
+5. DELETE ставит в очередь очистку векторов вместе со скрытием документа. Задание сохраняется после удаления строк версий. Ответ 204 может предшествовать очистке Qdrant.
+
+Документы со статусом `chunked`, созданные до миграции, можно индексировать без повторной загрузки и разбора. Команда для владельца использует переменные из примера загрузки.
+
+```bash
+curl -fsS -X POST "${headers[@]}" "$url/$document_id/reindex"
+curl -fsS "${headers[@]}" "$url/$document_id"
+```
+
+Запрос возвращает 202 для версий с готовыми фрагментами. Ответ 409 означает отсутствие таких версий либо конфликт с обработкой. Для чужого документа возвращается 404. При необходимости заново извлечь текст используйте `reprocess`.
+
+| Настройка | Значение по умолчанию |
+|---|---|
+| `EMBEDDING_MODEL`, `EMBEDDING_REVISION` | `intfloat/multilingual-e5-small`, `main`. Для воспроизводимости укажите SHA ревизии. |
+| `EMBEDDING_BATCH_SIZE` | 8 фрагментов, от 1 до 16. |
+| `EMBEDDING_URL` | `http://127.0.0.1:8081` на хосте, `http://embeddings:80` в Compose. |
+| `QDRANT_URL` | `http://127.0.0.1:6333` на хосте, `http://qdrant:6333` в Compose. |
+| `QDRANT_COLLECTION` | `docwatcher_e5_v1`, метрика Cosine. |
+
+При смене модели или ревизии укажите новую коллекцию, пересоздайте embeddings и indexer и выполните reindex для нужных документов. Старая коллекция остаётся под управлением оператора. Для запуска indexer на хосте используйте `uv run --locked python -m docwatcher.indexing` с теми же настройками БД, бакета и модели. Семантический поиск относится к Phase 5.
+
 ## Проверки перед коммитом и отправкой изменений
 
 Выполните `make hooks-install` из корня проекта после клонирования или обновления со старой конфигурации без `pre-push`. Понадобятся Git, uv и Make. Команда установит хуки `pre-commit` и `pre-push` в локальный `.git`. Все проверки выполняются на хосте с версиями из `uv.lock`. Docker и запущенная база не нужны.
 
 - Ruff проверяет код и форматирует добавленные в индекс Python-файлы. Black проверяет форматирование. Оба используют длину строки 100. Ревизии в `alembic/versions/` форматирует Black при генерации через Alembic.
 - mypy проверяет `src`, `tests` и `alembic/env.py` при каждом коммите.
-- Запускайте `uv run --locked pytest -q -m "not postgres"` перед отправкой изменений. Тесты PostgreSQL и S3 запускайте через `make test-integration`, проверку Kafka — через `make test-ingestion`.
+- Запускайте `uv run --locked pytest -q -m "not postgres"` перед отправкой изменений. Тесты PostgreSQL и S3 запускайте через `make test-integration`, проверку Kafka — через `make test-ingestion`, а полный путь до Qdrant — через `make test-vectors` с профилем `vectors`.
 - `make hooks` запускает настроенные проверки Git по всему репозиторию вручную.
 
 При ошибке коммит прерывается. Если Ruff изменил форматирование, проверьте изменения и добавьте их в индекс повторно. Для форматирования используйте `uv run --locked ruff format src tests alembic/env.py` или `uv run --locked black -l 100 alembic/versions` для миграций. Проверьте изменения, добавьте исправленные файлы через `git add` и повторите коммит.
@@ -236,6 +292,8 @@ Worker запускает для каждого файла отдельный п
 ## Проверка схемы и интеграционные тесты
 
 После запуска Compose выполните `docker compose exec backend alembic check` и `make test-integration`. Тесты используют временную таблицу для проверки фиксации и отката транзакций, включая ошибку на этапе COMMIT. Также проверяются недоступность БД и закрытие соединения при остановке приложения. Пользовательские записи остаются без изменений.
+
+Если временные бакеты перестали принимать новые файлы, проверьте `docker compose logs --tail 30 seaweedfs`. При сообщении `No writable volumes and no free volumes left` проверьте свободное место Docker и количество томов в `docker compose exec seaweedfs curl -fsS http://localhost:9333/dir/status`. SeaweedFS mini рассчитывает лимит числа томов по свободному месту и размеру тома. Для отдельного тестового стека с небольшим диском можно добавить `-master.volumeSizeLimitMB=64` в команду запуска mini. Не удаляйте рабочие тома для очистки тестовых данных.
 
 Для проверки с хоста укажите в `.env` тестовый экземпляр SeaweedFS и отдельную базу PostgreSQL с применёнными миграциями и выполните команды ниже. Первая проверяет соответствие схемы ORM-моделям, вторая запускает тесты с PostgreSQL и S3 без сквозного теста Kafka.
 
@@ -623,7 +681,7 @@ enterprise-rag-platform/
 - GET /api/v1/documents/{document_id}
 - GET /api/v1/documents/{document_id}/versions/{version}/download
 - DELETE /api/v1/documents/{document_id}
-- POST /api/v1/documents/{document_id}/reindex (после подключения индексации)
+- POST /api/v1/documents/{document_id}/reindex
 
 ### Chat
 - POST /api/v1/chat/completions

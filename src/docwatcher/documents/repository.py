@@ -7,6 +7,7 @@ from docwatcher.documents.enums import VersionStatus
 from docwatcher.exceptions import DocumentNotFound, Forbidden, IngestionConflict
 from docwatcher.models import Document, DocumentVersion, IngestionEvent, Membership
 from docwatcher.models.documents import PendingUpload
+from docwatcher.models.indexing import VectorJob, enqueue
 
 
 class DocumentRepository:
@@ -94,6 +95,7 @@ class DocumentRepository:
         version = await self.version(doc, number)
         if version.status not in {
             VersionStatus.CHUNKED,
+            VersionStatus.INDEXED,
             VersionStatus.FAILED,
             VersionStatus.UPLOADED,
         }:
@@ -104,7 +106,23 @@ class DocumentRepository:
                 raise IngestionConflict
             await self.session.delete(event)
             await self.session.flush()
+        await self.session.execute(delete(VectorJob).where(VectorJob.version_id == version.id))
         version.status = VersionStatus.PENDING
         version.error_code = None
         await self.save(IngestionEvent(version_id=version.id, bucket=bucket, run_id=uuid4()))
         return version
+
+    async def reindex(self, doc_id: UUID, bucket: str) -> int:
+        doc = await self.get(doc_id, lock=True)
+        versions = [v for v in await self.versions(doc) if v.chunk_count]
+        if not versions or any(
+            v.status not in (VersionStatus.CHUNKED, VersionStatus.INDEXED)
+            and v.error_code != "indexing_failed"
+            for v in versions
+        ):
+            raise IngestionConflict
+        for version in versions:
+            version.status = VersionStatus.CHUNKED
+            version.error_code = None
+            await enqueue(self.session, version, bucket)
+        return len(versions)
