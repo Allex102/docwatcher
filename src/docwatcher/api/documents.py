@@ -98,3 +98,16 @@ async def download(
 )
 async def delete_document(document_id: UUID, service: Service) -> None:
     await service.delete(document_id)
+
+
+@router.post(
+    "/{document_id}/versions/{version}/reprocess",
+    status_code=202,
+    response_model=Version,
+    responses={409: {"description": "Версия уже обрабатывается или ожидает отправки в DLQ"}},
+    summary="Повторно обработать сохранённую версию",
+)
+async def reprocess(
+    document_id: UUID, version: Annotated[int, Path(ge=1, le=2147483647)], service: Service
+) -> DocumentVersion:
+    return await service.reprocess(document_id, version)

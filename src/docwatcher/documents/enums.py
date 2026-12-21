@@ -11,6 +11,7 @@ class VersionStatus(StrEnum):
     PENDING = "pending"
     PROCESSING = "processing"
     CHUNKING = "chunking"
+    CHUNKED = "chunked"
     EMBEDDING = "embedding"
     INDEXED = "indexed"
     FAILED = "failed"

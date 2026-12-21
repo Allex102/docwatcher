@@ -1,10 +1,11 @@
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import Select, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from docwatcher.exceptions import DocumentNotFound, Forbidden
-from docwatcher.models import Document, DocumentVersion, Membership
+from docwatcher.documents.enums import VersionStatus
+from docwatcher.exceptions import DocumentNotFound, Forbidden, IngestionConflict
+from docwatcher.models import Document, DocumentVersion, IngestionEvent, Membership
 from docwatcher.models.documents import PendingUpload
 
 
@@ -75,7 +76,7 @@ class DocumentRepository:
         )
         return result is not None
 
-    async def save(self, item: Document | DocumentVersion | PendingUpload) -> None:
+    async def save(self, item: Document | DocumentVersion | PendingUpload | IngestionEvent) -> None:
         self.session.add(item)
         await self.session.flush()
 
@@ -86,3 +87,24 @@ class DocumentRepository:
             )
         )
         await self.session.delete(doc)
+
+    async def reprocess(self, doc_id: UUID, number: int, bucket: str) -> DocumentVersion:
+        """Serialize requests on the document, including versions with no outbox row."""
+        doc = await self.get(doc_id, lock=True)
+        version = await self.version(doc, number)
+        if version.status not in {
+            VersionStatus.CHUNKED,
+            VersionStatus.FAILED,
+            VersionStatus.UPLOADED,
+        }:
+            raise IngestionConflict
+        event = await self.session.get(IngestionEvent, version.id)
+        if event is not None:
+            if not event.dead or event.published_at is None or event.bucket != bucket:
+                raise IngestionConflict
+            await self.session.delete(event)
+            await self.session.flush()
+        version.status = VersionStatus.PENDING
+        version.error_code = None
+        await self.save(IngestionEvent(version_id=version.id, bucket=bucket, run_id=uuid4()))
+        return version
