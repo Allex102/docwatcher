@@ -860,3 +860,76 @@ async def test_vector_repair_and_collection_switch(
     assert await reconcile(state.engine, bucket, new) == (1, 0)
     assert not await points(store)
     assert len(await points(new)) == 1
+
+
+@pytest.mark.skipif(os.getenv("RUN_VECTOR_TESTS") != "1", reason="Requires vectors profile")
+async def test_vector_rag_permissions_and_deletion(
+    scenario: Scenario,
+    vector_document: tuple[str, Embeddings, Qdrant],
+) -> None:
+    import json
+
+    import httpx
+
+    from docwatcher.rag.llm import LlamaCpp
+
+    url, embed, store = vector_document
+    state = scenario.app.state
+    state.retriever.store = store
+    client = scenario.client
+    bucket = scenario.storage.bucket
+    assert await worker.run_once(state.engine, bucket, embed, store)
+    search = "/api/v1/search"
+    chat = "/api/v1/chat/completions"
+    history = "/api/v1/chat/history"
+    query = {"query": "hello", "min_score": -1, "format": "txt"}
+    question = {"question": "hello", "min_score": -1}
+    delete_during_generation = False
+    calls = []
+
+    async def llama(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tokenize":
+            return httpx.Response(200, json={"tokens": [1, 2, 3]})
+        calls.append(request)
+        assert request.url.path == "/v1/chat/completions"
+        assert "hello" in json.loads(request.content)["messages"][1]["content"]
+        if delete_during_generation:
+            assert (await client.delete(url)).status_code == 204
+        content = json.dumps({"claims": [{"text": "Greeting", "source": 1, "quote": "hello"}]})
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+        )
+
+    async with AsyncClient(base_url="http://llama", transport=httpx.MockTransport(llama)) as llm:
+        state.generator = LlamaCpp(llm, state.settings)
+        response = await client.post(search, json=query)
+        assert response.status_code == 200, response.text
+        (passage,) = response.json()
+        assert passage["content"] == "hello"
+        assert (await client.get(passage["download_url"])).content == b"hello"
+        assert (await client.post(search, json={**query, "format": "pdf"})).json() == []
+        assert (await client.post(search, json={**query, "document_id": str(uuid4())})).json() == []
+        assert (
+            await client.post(search, json=query, headers={"X-User-ID": str(uuid4())})
+        ).status_code == 403
+        response = await client.post(chat, json=question)
+        assert response.status_code == 200, response.text
+        answer = response.json()
+        assert answer["answer"] == "Greeting [1]"
+        assert answer["sources"][0]["quote"] == "hello"
+        assert answer["sources"][0]["chunk_id"] == passage["chunk_id"]
+        assert (await client.get(history)).json()[0]["response"] == answer
+        for headers in [scenario.peer_headers, scenario.other_headers]:
+            assert (await client.get(history, headers=headers)).json() == []
+            assert (await client.post(search, json=query, headers=headers)).json() == []
+            no_data = await client.post(chat, json=question, headers=headers)
+            assert no_data.json()["insufficient_context"] and no_data.json()["sources"] == []
+        assert len(calls) == 1
+        assert (await client.post(url + "/reindex")).status_code == 202
+        assert (await client.post(search, json=query)).json() == []
+        assert await worker.run_once(state.engine, bucket, embed, store)
+        delete_during_generation = True
+        response = await client.post(chat, json=question)
+        assert response.status_code == 409, response.text
+        assert (await client.get(history)).json() == []
+        assert (await client.post(search, json=query)).json() == []

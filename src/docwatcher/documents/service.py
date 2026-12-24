@@ -115,7 +115,7 @@ class DocumentService:
         # Commit the tombstone first. A failed cleanup can then be retried safely.
         async with self.transaction() as repo:
             doc = await repo.get(doc_id, lock=True, deleting=True)
-            doc.deleting = True
+            await repo.hide(doc)
             versions = await repo.versions(doc)
             for version in versions:
                 await retire(repo.session, version.id)

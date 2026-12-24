@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.exceptions import DocumentNotFound, Forbidden, IngestionConflict
-from docwatcher.models import Document, DocumentVersion, IngestionEvent, Membership
+from docwatcher.models import ChatTurn, Document, DocumentVersion, IngestionEvent, Membership
 from docwatcher.models.documents import PendingUpload
 from docwatcher.models.indexing import enqueue, lock_key, suspend
 
@@ -81,6 +81,16 @@ class DocumentRepository:
     async def save(self, item: Document | DocumentVersion | PendingUpload | IngestionEvent) -> None:
         self.session.add(item)
         await self.session.flush()
+
+    async def hide(self, doc: Document) -> None:
+        doc.deleting = True
+        await self.session.execute(
+            delete(ChatTurn).where(
+                ChatTurn.tenant_id == self.tenant,
+                ChatTurn.owner_id == self.owner,
+                ChatTurn.documents.contains([str(doc.id)]),
+            )
+        )
 
     async def purge(self, doc: Document) -> None:
         await self.session.execute(

@@ -74,10 +74,53 @@ async def test_vector_stack() -> None:
             try:
                 first = await indexed()
                 assert len(first) == 2
+                result = await api.post(
+                    "/api/v1/search",
+                    json={
+                        "query": "привет",
+                        "document_id": document_id,
+                        "min_score": -1,
+                        "top_k": 1,
+                    },
+                    timeout=settings.embedding_timeout,
+                )
+                assert result.status_code == 200, result.text
+                (hit,) = result.json()
+                assert hit["chunk_id"] in first and hit["content"] in data
                 queued = await api.post(url + "/reindex")
                 assert queued.status_code == 202 and queued.json() == {"queued": 1}
                 second = await indexed()
                 assert first.keys() == second.keys() and first != second
+
+                fact = "Срок хранения отчётов проекта Лазурь составляет 47 дней."
+                added = await api.post(
+                    url + "/versions", files={"file": ("rules.txt", fact.encode())}
+                )
+                assert added.status_code == 201, added.text
+                await indexed()
+                question = "Сколько дней хранятся отчёты проекта Лазурь? Укажи число цифрами."
+                filters = {"document_id": document_id, "min_score": -1}
+                response = await api.post(
+                    "/api/v1/search",
+                    json={"query": question, **filters},
+                    timeout=settings.embedding_timeout,
+                )
+                assert response.status_code == 200, response.text
+                assert {hit["version"] for hit in response.json()} == {2}
+                if os.getenv("RUN_LLM_TESTS") == "1":
+                    result = await api.post(
+                        "/api/v1/chat/completions",
+                        json={"question": question, **filters},
+                        timeout=settings.llm_timeout + settings.embedding_timeout + 10,
+                    )
+                    assert result.status_code == 200, result.text
+                    answer = result.json()
+                    assert "47" in answer["answer"] and not answer["insufficient_context"], answer
+                    assert any(
+                        "47" in src["quote"] and src["quote"] in fact and src["version"] == 2
+                        for src in answer["sources"]
+                    )
+                    assert (await api.get("/api/v1/chat/history")).json()[0]["response"] == answer
             finally:
                 assert (await api.delete(url)).status_code == 204
             async with asyncio.timeout(30):

@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
@@ -11,7 +12,11 @@ from starlette.types import StatelessLifespan
 from docwatcher.config import Settings
 from docwatcher.database import database_url
 from docwatcher.documents.storage import DocumentStorage
+from docwatcher.indexing.embeddings import TEI
+from docwatcher.indexing.qdrant import Qdrant
 from docwatcher.middleware.request_logging import configure_logging
+from docwatcher.rag.llm import LlamaCpp
+from docwatcher.rag.retrieval import Retriever
 
 
 def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastAPI]:
@@ -32,6 +37,25 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
             storage = DocumentStorage(config.s3) if config.s3 else None
             if storage:
                 stack.callback(storage.close)
+
+            async def client(url: str, timeout: int) -> httpx.AsyncClient:
+                return await stack.enter_async_context(
+                    httpx.AsyncClient(base_url=url, timeout=timeout, trust_env=False)
+                )
+
+            provider = TEI(
+                await client(str(config.embedding_url), config.embedding_timeout),
+                config.embedding_model,
+                config.embedding_revision,
+            )
+            store = Qdrant(
+                await client(str(config.qdrant_url), config.qdrant_timeout),
+                config.qdrant_collection,
+            )
+            app.state.retriever = Retriever(provider, store, config.cache_limit)
+            app.state.generator = LlamaCpp(
+                await client(str(config.llm_url), config.llm_timeout), config
+            )
             app.state.storage = storage
             app.state.settings = config
             app.state.engine = engine
@@ -40,6 +64,8 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
                 yield
             finally:
                 del (
+                    app.state.generator,
+                    app.state.retriever,
                     app.state.storage,
                     app.state.session_factory,
                     app.state.engine,
