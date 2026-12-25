@@ -15,7 +15,7 @@ from docwatcher.indexing.qdrant import Qdrant, match
 from docwatcher.models import VectorJob
 from docwatcher.schemas import Filters, Hit
 
-from .repository import eligible, hydrate
+from .repository import RAGRepository
 
 hits = TypeAdapter(list[Hit])
 
@@ -28,9 +28,15 @@ class Retriever:
 
     async def search(self, docs: DocumentService, query: str, filters: Filters) -> list[Result]:
         async with docs.transaction() as repo:
+            rag = RAGRepository(
+                repo.session,
+                docs.settings,
+                docs.tenant,
+                docs.owner,
+            )
             runs = list(
                 await repo.session.scalars(
-                    eligible(docs, filters).with_only_columns(VectorJob.run_id)
+                    rag.eligible(docs, filters).with_only_columns(VectorJob.run_id)
                 )
             )
         if not runs:
@@ -57,7 +63,13 @@ class Retriever:
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
             raise SearchUnavailable from exc
         async with docs.transaction() as repo:
-            return await hydrate(repo, docs, filters, candidates)
+            rag = RAGRepository(
+                repo.session,
+                docs.settings,
+                docs.tenant,
+                docs.owner,
+            )
+            return await rag.hydrate(repo, docs, filters, candidates)
 
     async def _candidates(
         self,

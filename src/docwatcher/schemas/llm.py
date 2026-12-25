@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, FiniteFloat, NonNegativeInt
 
 
 class Claim(BaseModel):
@@ -18,3 +18,12 @@ class Claim(BaseModel):
 class Completion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     claims: list[Claim] = Field(max_length=8)
+
+
+class Usage(BaseModel):
+    prompt_tokens: NonNegativeInt | None = None
+    completion_tokens: NonNegativeInt | None = None
+
+
+class Timings(BaseModel):
+    predicted_per_second: FiniteFloat | None = Field(default=None, ge=0)

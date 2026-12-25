@@ -2,10 +2,13 @@ import json
 import logging
 from time import perf_counter
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from docwatcher.documents.service import DocumentService
 from docwatcher.schemas import Answer, HistoryItem, Passage, Question, Search
 
-from . import repository
+from .repository import RAGRepository
 from .generation import Generator
 from .retrieval import Retriever
 
@@ -17,6 +20,16 @@ class RAGService:
         self.docs = docs
         self.retriever = retriever
         self.generator = generator
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[RAGRepository]:
+        async with self.docs.transaction() as repo:
+            yield RAGRepository(
+                repo.session,
+                self.docs.settings,
+                self.docs.tenant,
+                self.docs.owner,
+            )
 
     async def search(self, request: Search) -> list[Passage]:
         results = await self.retriever.search(self.docs, request.query, request)
@@ -30,12 +43,12 @@ class RAGService:
         finished = perf_counter()
         # Compare the original chunks, even when only a slice fit the prompt.
         included = {p.chunk_id for p in generated.context}
-        await repository.save_turn(
-            self.docs,
-            request,
-            [r for r in results if r.passage.chunk_id in included],
-            generated.answer,
-        )
+        async with self.transaction() as repo:
+            await repo.save_turn(
+                request,
+                [r for r in results if r.passage.chunk_id in included],
+                generated.answer,
+            )
         usage = generated.generation
         logger.info(
             json.dumps(

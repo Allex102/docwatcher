@@ -1,21 +1,14 @@
 import asyncio
-from dataclasses import dataclass
 
 from docwatcher.config import Settings
 from docwatcher.exceptions import LLMUnavailable
-from docwatcher.llm.provider import Generation, LanguageModel
-from docwatcher.schemas import Answer, Completion, Passage
+from docwatcher.llm.provider import LanguageModel
+from docwatcher.schemas import Completion, Passage
+from docwatcher.dto import GeneratedAnswer
 
 from .citations import abstain, validate_answer
 from .context import fit_context
 from .prompts import messages
-
-
-@dataclass
-class GeneratedAnswer:
-    answer: Answer
-    context: list[Passage]
-    generation: Generation | None = None
 
 
 class Generator:
