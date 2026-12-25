@@ -118,7 +118,7 @@ services:
       - ./models:/models:ro
     command:
       - -m
-      - /models/${LLM_FILE:-Qwen3-8B-Q4_K_M.gguf}
+      - /llm/${LLM_FILE:-Qwen3-8B-Q4_K_M.gguf}
       - --alias
       - ${LLM_MODEL:-qwen3-8b}
       - --host

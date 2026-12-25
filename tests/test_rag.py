@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from docwatcher.config import Settings
 from docwatcher.main import create_app
 from docwatcher.rag.llm import LlamaCpp, LLMUnavailable, validate_answer
-from docwatcher.rag.schemas import Passage, Question, Search
+from docwatcher.schemas import Passage, Question, Search
 
 
 def passage(content: str = "Отпуск длится 28 дней.") -> Passage:

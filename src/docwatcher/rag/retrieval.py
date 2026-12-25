@@ -1,50 +1,23 @@
 """Restrict vector search to authorized generations and hydrate text from PostgreSQL."""
 
-from dataclasses import dataclass
 from itertools import batched
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, FiniteFloat, TypeAdapter
+from pydantic import TypeAdapter
 from sqlalchemy import Select, and_, select, true
 from sqlalchemy.orm import aliased
 
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.service import DocumentService
-from docwatcher.exceptions import AppError
+from docwatcher.exceptions import SearchUnavailable
 from docwatcher.indexing.embeddings import TEI, Embeddings
 from docwatcher.indexing.qdrant import Qdrant, match
 from docwatcher.models import Document, DocumentChunk, DocumentVersion, VectorJob
-
-from .schemas import Filters, Passage
-
-
-class SearchUnavailable(AppError):
-    status_code = 503
-    code = "search_unavailable"
-    detail = "Document search unavailable"
-
-
-class Payload(BaseModel):
-    run_id: UUID
-    version_id: UUID
-    content_hash: str
-
-
-class Hit(BaseModel):
-    id: UUID
-    score: FiniteFloat
-    payload: Payload
-
+from docwatcher.schemas import Filters, Hit, Passage, Result
 
 hits = TypeAdapter(list[Hit])
-
-
-@dataclass
-class Result:
-    hit: Hit
-    passage: Passage
 
 
 def eligible(docs: DocumentService, filters: Filters) -> Select[tuple[UUID, UUID, str]]:

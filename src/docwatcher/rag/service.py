@@ -1,18 +1,12 @@
 from sqlalchemy import select
 
 from docwatcher.documents.service import DocumentService
-from docwatcher.exceptions import AppError
+from docwatcher.exceptions import ContextChanged
 from docwatcher.models import ChatTurn
+from docwatcher.rag.llm import Generator, abstain
+from docwatcher.schemas import Answer, HistoryItem, Passage, Question, Search
 
-from .llm import Generator, abstain
 from .retrieval import Retriever, hydrate
-from .schemas import Answer, HistoryItem, Passage, Question, Search
-
-
-class ContextChanged(AppError):
-    status_code = 409
-    code = "context_changed"
-    detail = "Document context changed, retry the question"
 
 
 class RAGService:

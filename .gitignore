@@ -11,4 +11,4 @@ __pycache__/
 *.pyc
 *.pyo
 /.python-version
-/models/
+/src/docwatcher/llm/

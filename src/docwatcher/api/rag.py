@@ -1,24 +1,12 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Query
 
-from docwatcher.dependencies import get_document_service
-from docwatcher.documents.service import DocumentService
-from docwatcher.rag.schemas import Answer, HistoryItem, Passage, Question, Search
+from docwatcher.dependencies import get_rag_service
 from docwatcher.rag.service import RAGService
+from docwatcher.schemas import Answer, HistoryItem, Passage, Question, Search
 
 router = APIRouter(prefix="/api/v1", tags=["rag"], max_body_size=32768)
-
-
-async def get_rag_service(
-    request: Request,
-    response: Response,
-    docs: Annotated[DocumentService, Depends(get_document_service)],
-) -> RAGService:
-    response.headers["Cache-Control"] = "private, no-store"
-    state = request.app.state
-    return RAGService(docs, state.retriever, state.generator)
-
 
 Service = Annotated[RAGService, Depends(get_rag_service)]
 
