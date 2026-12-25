@@ -50,6 +50,10 @@ class Answer(BaseModel):
         description="Источники информации, использованные в ответе",
     )
     reason: RefusalReason | None = Field(default=None, description="Причина отказа от ответа")
+    has_conflict: bool = Field(
+        default=False,
+        description="В ответе приведены противоречащие друг другу сведения из разных документов",
+    )
     insufficient_context: bool = Field(
         description="Не удалось сформировать проверенный ответ",
     )

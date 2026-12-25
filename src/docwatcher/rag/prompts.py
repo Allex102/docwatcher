@@ -12,13 +12,22 @@ class Prompt(StrEnum):
 Верни JSON с массивом claims. Для каждого утверждения укажи text без ссылок,
 source (номер фрагмента с 1), quote (короткая дословная цитата из него).
 Сохраняй числа, даты, валюты и проценты в том же виде, что в цитате.
-Если сведений для ответа недостаточно, верни {"claims":[]}."""
+Сопоставь документы. Если разные документы (document) дают несовместимые ответы
+на один и тот же вопрос при одинаковых условиях, приведи обе версии отдельными
+утверждениями с цитатами, не выбирай одну и укажи has_conflict=true.
+Разные показатели, периоды или расхождение с предположением пользователя
+не являются противоречием между документами. Тогда укажи has_conflict=false.
+Если сведений для ответа недостаточно, верни {"claims":[],"has_conflict":false}."""
 
 
 def messages(question: str, passages: list[Passage]) -> Messages:
+    documents = {doc: i for i, doc in enumerate(dict.fromkeys(p.document_id for p in passages), 1)}
     data = {
         "question": question,
-        "passages": [{"source": i, "content": p.content} for i, p in enumerate(passages, 1)],
+        "passages": [
+            {"source": i, "document": documents[p.document_id], "content": p.content}
+            for i, p in enumerate(passages, 1)
+        ],
     }
     # Keep literal chat-template delimiters inside the JSON data.
     content = json.dumps(data, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")

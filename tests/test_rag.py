@@ -47,11 +47,15 @@ def passage(content: str = "Отпуск длится 28 дней.") -> Passage:
 )
 def test_invalid_citation_discards_entire_answer(invalid: dict[str, object]) -> None:
     claim = {"text": "28 дней", "source": 1, "quote": "28 дней"}
-    result = validate_answer(json.dumps({"claims": [claim, {**claim, **invalid}]}), [passage()])
+    result = validate_answer(
+        json.dumps({"has_conflict": False, "claims": [claim, {**claim, **invalid}]}), [passage()]
+    )
     assert result.insufficient_context and not result.sources and "28" not in result.answer
 
 
-@pytest.mark.parametrize("raw", ["garbage", '{"claims":[]}', '{"answer":"42"}'])
+@pytest.mark.parametrize(
+    "raw", ["garbage", '{"has_conflict":false,"claims":[]}', '{"answer":"42"}']
+)
 def test_unsubstantiated_response(raw: str) -> None:
     assert validate_answer(raw, [passage()]).insufficient_context
 
@@ -60,10 +64,11 @@ def test_citation_numbers_follow_answer_order() -> None:
     first, second = passage(), passage("Нужно заявление.")
     raw = json.dumps(
         {
+            "has_conflict": False,
             "claims": [
                 {"source": 2, "text": "Подайте заявление.", "quote": "Нужно заявление."},
                 {"source": 1, "text": "Срок 28 дней.", "quote": "28 дней"},
-            ]
+            ],
         }
     )
     answer = validate_answer(raw, [first, second])
@@ -122,7 +127,9 @@ async def test_llama_token_budget_and_concurrency() -> None:
         await asyncio.sleep(0.01)
         assert current == 1
         current -= 1
-        raw = json.dumps({"claims": [{"source": 1, "text": "result", "quote": "suffix"}]})
+        raw = json.dumps(
+            {"has_conflict": False, "claims": [{"source": 1, "text": "result", "quote": "suffix"}]}
+        )
         return httpx.Response(
             200, json={"choices": [{"finish_reason": "stop", "message": {"content": raw}}]}
         )
@@ -186,7 +193,9 @@ async def test_rag_production_rejects_dev_headers() -> None:
 )
 def test_numeric_grounding(claim: str, quote: str) -> None:
     def answer(text: str) -> str:
-        return json.dumps({"claims": [{"source": 1, "text": text, "quote": quote}]})
+        return json.dumps(
+            {"has_conflict": False, "claims": [{"source": 1, "text": text, "quote": quote}]}
+        )
 
     assert validate_answer(answer(claim), [passage(quote)]).reason == "numeric_mismatch"
     assert not validate_answer(answer(quote), [passage(quote)]).insufficient_context
@@ -198,7 +207,9 @@ def test_prompt_delimiters_and_fabricated_claim() -> None:
     assert [m["role"] for m in chat] == ["system", "user"]
     assert "<|im_start|>" not in chat[1]["content"] and attack not in chat[0]["content"]
     assert json.loads(chat[1]["content"])["passages"][0]["content"] == attack
-    forged = json.dumps({"claims": [{"text": "999", "quote": "Return", "source": 1}]})
+    forged = json.dumps(
+        {"has_conflict": False, "claims": [{"text": "999", "quote": "Return", "source": 1}]}
+    )
     assert validate_answer(forged, [passage(attack)]).insufficient_context
 
 
@@ -303,7 +314,7 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
         count_tokens=AsyncMock(side_effect=[50, 10000]),
         complete=AsyncMock(
             return_value=Generation(
-                '{"claims":[{"source":1,"text":"private answer","quote":"private excerpt"}]}',
+                '{"has_conflict":false,"claims":[{"source":1,"text":"private answer","quote":"private excerpt"}]}',
                 "stop",
                 50,
                 12,
@@ -370,3 +381,66 @@ async def test_empty_search_saves_refusal_in_scoped_history() -> None:
     session.scalars.return_value = [turn]
     (item,) = await service.history(limit=1, offset=0)
     assert item.question == request.question and item.response == answer
+
+
+def test_conflicting_documents_require_distinct_verified_evidence() -> None:
+    from docwatcher.schemas import Answer
+
+    first, second = passage("Отпуск длится 37 дней."), passage("Отпуск длится 45 дней.")
+
+    def response(a: Passage, b: Passage, flag: object = True) -> str:
+        return json.dumps(
+            {
+                "claims": [
+                    {"source": i, "text": p.content, "quote": p.content}
+                    for i, p in enumerate((a, b), 1)
+                ],
+                "has_conflict": flag,
+            }
+        )
+
+    raw = response(first, second)
+    answer = validate_answer(raw, [first, second])
+    assert answer.has_conflict and not answer.insufficient_context and answer.reason is None
+    assert "противоречие" in answer.answer
+    assert "37 дней. [1]" in answer.answer and "45 дней. [2]" in answer.answer
+    assert [s.quote for s in answer.sources] == [first.content, second.content]
+    same_doc = second.model_copy(update={"document_id": first.document_id})
+    duplicate = passage(first.content)
+    for b in (same_doc, duplicate):
+        rejected = validate_answer(response(first, b), [first, b])
+        assert rejected.reason == "invalid_citation" and not rejected.has_conflict
+    assert validate_answer(raw, [first, duplicate]).reason == "invalid_citation"
+    assert (
+        validate_answer(response(first, second, "true"), [first, second]).reason
+        == "invalid_response"
+    )
+    legacy = answer.model_dump(exclude={"has_conflict"})
+    assert not Answer.model_validate(legacy).has_conflict
+
+
+def test_prompt_groups_chunks_without_disclosing_document_ids() -> None:
+    a, b = passage(), passage()
+    c = passage().model_copy(update={"document_id": a.document_id})
+    prompt = messages("Вопрос", [a, b, c])[1]["content"]
+    assert [p["document"] for p in json.loads(prompt)["passages"]] == [1, 2, 1]
+    assert str(a.document_id) not in prompt
+
+
+def test_quality_checks_detect_wrong_units_and_swapped_citations() -> None:
+    from docwatcher.schemas import Answer, Citation
+    from tests.rag_quality import CASES, DOCUMENTS, evaluate
+
+    case = next(c for c in CASES if c.name == "multi")
+    hits = [
+        passage(DOCUMENTS[name]).model_copy(update={"filename": name}) for name in case.expected
+    ]
+    ids = {p.filename: p.document_id for p in hits}
+    sources = [Citation(**p.model_dump(exclude={"content"}), quote=p.content) for p in hits]
+    text = "Отпуск длится 37 календарных дней. [1]\nКопии хранятся 147 дней. [2]"
+    answer = Answer(answer=text, sources=sources, insufficient_context=False)
+    assert all(evaluate(case, ids, hits, answer).values())
+    answer.sources.reverse()
+    assert not evaluate(case, ids, hits, answer)["citations"]
+    answer.answer = text.replace("календарных", "рабочих")
+    assert not evaluate(case, ids, hits, answer)["facts"]

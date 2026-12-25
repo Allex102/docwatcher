@@ -18,6 +18,7 @@ class Claim(BaseModel):
 class Completion(BaseModel):
     model_config = ConfigDict(extra="forbid")
     claims: list[Claim] = Field(max_length=8)
+    has_conflict: bool = Field(strict=True)
 
 
 class Usage(BaseModel):

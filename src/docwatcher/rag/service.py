@@ -77,6 +77,7 @@ class RAGService:
                     "citations": len(generated.answer.sources),
                     "insufficient_context": generated.answer.insufficient_context,
                     "reason": generated.answer.reason,
+                    "has_conflict": generated.answer.has_conflict,
                 }
             )
         )

@@ -49,4 +49,16 @@ def validate_answer(raw: str, context: list[Passage]) -> Answer:
             return abstain("numeric_mismatch")
         sources.append(Citation(**source.model_dump(exclude={"content"}), quote=claim.quote))
         lines.append(f"{claim.text} [{number}]")
-    return Answer(answer="\n".join(lines), sources=sources, insufficient_context=False)
+    if completion.has_conflict:
+        documents = {source.document_id for source in sources}
+        quotes = {" ".join(source.quote.casefold().split()).rstrip(".") for source in sources}
+        if len(documents) < 2 or len(quotes) < 2:
+            return abstain("invalid_citation")
+        lines.insert(0, "В документах обнаружено противоречие.")
+        lines.append("По этим фрагментам нельзя определить, какая версия верна.")
+    return Answer(
+        answer="\n".join(lines),
+        sources=sources,
+        insufficient_context=False,
+        has_conflict=completion.has_conflict,
+    )

@@ -1,4 +1,4 @@
-.PHONY: all build-all test-all build up stop down logs migrate makemigration test test-integration test-ingestion vectors rag test-vectors test-rag lint format shell db hooks-install hooks
+.PHONY: all build-all test-all build up stop down logs migrate makemigration test test-integration test-ingestion vectors rag test-vectors test-rag test-rag-quality lint format shell db hooks-install hooks
 
 export LOCAL_UID ?= $(shell id -u)
 export LOCAL_GID ?= $(shell id -g)
@@ -59,6 +59,12 @@ test-vectors:
 test-rag:
 	docker compose exec backend alembic current --check-heads
 	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_LLM_TESTS=1 backend pytest -p no:cacheprovider tests/integration/test_vectors.py
+
+test-rag-quality:
+	docker compose exec -T backend alembic current --check-heads
+	docker compose exec -T -e APP_ENV=testing -e RUN_LLM_TESTS=1 \
+		$(if $(QUALITY_MIN_SCORE),-e RAG_MIN_SCORE="$(QUALITY_MIN_SCORE)") \
+		backend pytest -p no:cacheprovider -q tests/integration/test_rag_quality.py
 
 lint:
 	docker compose exec backend ruff check src tests alembic/env.py

@@ -898,7 +898,9 @@ async def test_vector_rag_permissions_and_deletion(
         assert "hello" in json.loads(request.content)["messages"][1]["content"]
         if delete_during_generation:
             assert (await client.delete(url)).status_code == 204
-        content = json.dumps({"claims": [{"text": "Greeting", "source": 1, "quote": "hello"}]})
+        content = json.dumps(
+            {"has_conflict": False, "claims": [{"text": "Greeting", "source": 1, "quote": "hello"}]}
+        )
         return httpx.Response(
             200, json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
         )
@@ -968,7 +970,7 @@ async def test_vector_chat_waits_for_document_writer(
         async def generate(self, question: str, passages: list[Passage]) -> GeneratedAnswer:
             started.set()
             await resume.wait()
-            raw = '{"claims":[{"text":"Greeting","source":1,"quote":"hello"}]}'
+            raw = '{"has_conflict":false,"claims":[{"text":"Greeting","source":1,"quote":"hello"}]}'
             return GeneratedAnswer(validate_answer(raw, passages), passages)
 
     state.generator = SlowModel()
