@@ -9,3 +9,8 @@
 **/__pycache__/
 **/*.pyc
 **/.env*
+**/*.gguf
+**/*.safetensors
+**/*.onnx
+**/*.pt
+**/*.pth

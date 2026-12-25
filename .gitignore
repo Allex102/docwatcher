@@ -1,5 +1,3 @@
-gitignore
-
 /.venv/
 /.env
 
@@ -12,3 +10,8 @@ __pycache__/
 *.pyo
 /.python-version
 /models/
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
