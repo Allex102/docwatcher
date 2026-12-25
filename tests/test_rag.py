@@ -269,14 +269,15 @@ async def test_batch_search_restricts_runs_and_keeps_best_results() -> None:
 
 
 async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import logging
-    from unittest.mock import AsyncMock, Mock
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, Mock, patch
 
-    from docwatcher.dto.rag import Result
+    from docwatcher.dto import Result
     from docwatcher.llm.provider import Generation
-    from docwatcher.rag import repository
+    from docwatcher.rag.repository import RAGRepository
     from docwatcher.rag.service import RAGService
     from docwatcher.schemas import Hit, Payload
 
@@ -292,7 +293,12 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
         )
 
     first, second = result("private excerpt"), result("omitted text")
-    retriever = Mock(search=AsyncMock(return_value=[first, second]))
+    hits = [first.hit, second.hit]
+    runs = [h.payload.run_id for h in hits]
+    repo = Mock(spec=RAGRepository)
+    repo.eligible_runs.return_value = runs
+    repo.hydrate.return_value = [first, second]
+    retriever = Mock(search=AsyncMock(return_value=hits))
     llm = Mock(
         count_tokens=AsyncMock(side_effect=[50, 10000]),
         complete=AsyncMock(
@@ -305,8 +311,6 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
             )
         ),
     )
-    saved = AsyncMock()
-    monkeypatch.setattr(repository, "save_turn", saved)
     service = RAGService(
         Mock(),
         retriever,
@@ -314,10 +318,16 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
             llm, Settings(_env_file="env.example", llm_context_size=4096, llm_max_tokens=512)
         ),
     )
-    with caplog.at_level(logging.INFO, logger="docwatcher.requests.rag"):
-        answer = await service.answer(Question(question="private question"))
+    request = Question(question="private question")
+    with (
+        patch.object(service, "transaction", return_value=nullcontext(repo)),
+        caplog.at_level(logging.INFO, logger="docwatcher.requests.rag"),
+    ):
+        answer = await service.answer(request)
     assert not answer.insufficient_context
-    assert saved.await_args is not None and saved.await_args.args[2] == [first]
+    repo.eligible_runs.assert_awaited_once_with(request)
+    repo.hydrate.assert_awaited_once_with(request, hits)
+    repo.save_turn.assert_awaited_once_with(request, [first], answer)
     event = json.loads(caplog.records[-1].getMessage())
     assert event["retrieved_chunks"] == 2 and event["context_chunks"] == 1
     assert (event["prompt_tokens"], event["completion_tokens"], event["tokens_per_second"]) == (
@@ -326,3 +336,37 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
         9.5,
     )
     assert "private" not in caplog.text and "omitted" not in caplog.text
+
+
+async def test_empty_search_saves_refusal_in_scoped_history() -> None:
+    from contextlib import nullcontext
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from docwatcher.documents.service import DocumentService
+    from docwatcher.rag.service import RAGService
+
+    session = Mock(spec=AsyncSession)
+    session.scalars.return_value = []
+    factory = Mock()
+    factory.begin.return_value = nullcontext(session)
+    settings = Settings(_env_file="env.example")
+    docs = DocumentService(factory, None, uuid4(), uuid4(), settings)
+    retriever = Mock()
+    service = RAGService(docs, retriever, Generator(Mock(), settings))
+
+    request = Question(question="Any documents?")
+    answer = await service.answer(request)
+    assert answer.reason == "no_results"
+    retriever.search.assert_not_called()
+    session.add.assert_called_once()
+    turn = session.add.call_args.args[0]
+    assert (turn.tenant_id, turn.owner_id) == (docs.tenant, docs.owner)
+    assert turn.documents == []
+
+    turn.id, turn.created_at = uuid4(), datetime.now(UTC)
+    session.scalars.return_value = [turn]
+    (item,) = await service.history(limit=1, offset=0)
+    assert item.question == request.question and item.response == answer

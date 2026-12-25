@@ -1,7 +1,7 @@
 from .base_rag import Filters, Source
 from .documents import Details, Summary, Version
 from .ingestion import Message
-from .llm import Completion, Usage, Timings
+from .llm import Completion, Timings, Usage
 from .rag import (
     Answer,
     Citation,
@@ -13,7 +13,6 @@ from .rag import (
     RefusalReason,
     Search,
 )
-
 
 __all__ = [
     "Answer",
@@ -31,7 +30,7 @@ __all__ = [
     "Search",
     "Source",
     "Summary",
-    "Version",
     "Timings",
     "Usage",
+    "Version",
 ]

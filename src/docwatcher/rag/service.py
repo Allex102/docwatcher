@@ -1,15 +1,15 @@
 import json
 import logging
-from time import perf_counter
-
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import perf_counter
 
 from docwatcher.documents.service import DocumentService
-from docwatcher.schemas import Answer, HistoryItem, Passage, Question, Search
+from docwatcher.dto import Result
+from docwatcher.schemas import Answer, Filters, HistoryItem, Passage, Question, Search
 
-from .repository import RAGRepository
 from .generation import Generator
+from .repository import RAGRepository
 from .retrieval import Retriever
 
 logger = logging.getLogger("docwatcher.requests.rag")
@@ -31,13 +31,25 @@ class RAGService:
                 self.docs.owner,
             )
 
+    async def _retrieve(self, query: str, filters: Filters) -> list[Result]:
+        async with self.transaction() as repo:
+            runs = await repo.eligible_runs(filters)
+        if not runs:
+            return []
+        # Release the database connection during TEI and Qdrant requests.
+        candidates = await self.retriever.search(
+            query, filters, runs, tenant=self.docs.tenant, settings=self.docs.settings
+        )
+        async with self.transaction() as repo:
+            return await repo.hydrate(filters, candidates)
+
     async def search(self, request: Search) -> list[Passage]:
-        results = await self.retriever.search(self.docs, request.query, request)
+        results = await self._retrieve(request.query, request)
         return [r.passage for r in results]
 
     async def answer(self, request: Question) -> Answer:
         started = perf_counter()
-        results = await self.retriever.search(self.docs, request.question, request)
+        results = await self._retrieve(request.question, request)
         retrieved = perf_counter()
         generated = await self.generator.generate(request.question, [r.passage for r in results])
         finished = perf_counter()
@@ -71,4 +83,5 @@ class RAGService:
         return generated.answer
 
     async def history(self, limit: int, offset: int) -> list[HistoryItem]:
-        return await repository.history(self.docs, limit, offset)
+        async with self.transaction() as repo:
+            return await repo.history(limit, offset)

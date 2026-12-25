@@ -4,10 +4,9 @@ import httpx
 
 from docwatcher.config import Settings
 from docwatcher.exceptions import LLMUnavailable
+from docwatcher.schemas import Timings, Usage
 
 from .provider import Generation, Messages
-
-from docwatcher.schemas import Usage, Timings
 
 
 class LlamaCpp:

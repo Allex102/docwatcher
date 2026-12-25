@@ -1,8 +1,7 @@
 from dataclasses import dataclass
 
-from docwatcher.schemas.rag import Hit
 from docwatcher.llm.provider import Generation
-from docwatcher.schemas import Answer, Passage
+from docwatcher.schemas import Answer, Hit, Passage
 
 
 @dataclass

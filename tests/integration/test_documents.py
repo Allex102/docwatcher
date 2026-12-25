@@ -952,8 +952,8 @@ async def test_vector_chat_waits_for_document_writer(
     vector_document: tuple[str, Embeddings, Qdrant],
     change: str,
 ) -> None:
+    from docwatcher.dto import GeneratedAnswer
     from docwatcher.rag.citations import validate_answer
-    from docwatcher.rag.generation import GeneratedAnswer
     from docwatcher.schemas import Passage
 
     url, embed, store = vector_document

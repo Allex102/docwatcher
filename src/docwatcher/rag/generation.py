@@ -1,10 +1,10 @@
 import asyncio
 
 from docwatcher.config import Settings
+from docwatcher.dto import GeneratedAnswer
 from docwatcher.exceptions import LLMUnavailable
 from docwatcher.llm.provider import LanguageModel
 from docwatcher.schemas import Completion, Passage
-from docwatcher.dto import GeneratedAnswer
 
 from .citations import abstain, validate_answer
 from .context import fit_context
