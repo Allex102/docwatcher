@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     embedding_timeout: PositiveInt = 120
     embedding_revision: NonEmpty = "main"
     embedding_batch_size: int = Field(default=8, ge=1, le=16)
+    llm_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8080")
+    llm_model: NonEmpty = "qwen3-8b"
+    llm_timeout: PositiveInt = 120
+    llm_context_size: int = Field(default=4096, ge=1024, le=131072)
+    llm_max_tokens: PositiveInt = 512
+    rag_min_score: float = Field(default=0.8, ge=-1, le=1)
     ingestion_timeout: int = Field(default=120, ge=1, le=1800)
     parser_memory_mb: int = Field(default=512, ge=128, le=8192)
     chunk_size: int = Field(default=1000, ge=1, le=8192)
@@ -79,4 +85,6 @@ class Settings(BaseSettings):
     def check_overlap(self) -> "Settings":
         if self.chunk_overlap >= self.chunk_size:
             raise ValueError("CHUNK_OVERLAP must be smaller than CHUNK_SIZE")
+        if self.llm_max_tokens + 512 > self.llm_context_size:
+            raise ValueError("Reserve at least 512 tokens for the prompt")
         return self
