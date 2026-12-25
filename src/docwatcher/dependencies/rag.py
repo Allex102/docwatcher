@@ -2,9 +2,10 @@ from typing import Annotated
 
 from fastapi import Depends, Request, Response
 
-from docwatcher.dependencies import get_document_service
 from docwatcher.documents.service import DocumentService
 from docwatcher.rag.service import RAGService
+
+from .documents import get_document_service
 
 
 async def get_rag_service(

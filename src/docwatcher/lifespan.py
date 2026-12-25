@@ -14,8 +14,9 @@ from docwatcher.database import database_url
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.indexing.embeddings import TEI
 from docwatcher.indexing.qdrant import Qdrant
+from docwatcher.llm.llama_cpp import LlamaCpp
 from docwatcher.middleware.request_logging import configure_logging
-from docwatcher.rag.llm import LlamaCpp
+from docwatcher.rag.generation import Generator
 from docwatcher.rag.retrieval import Retriever
 
 
@@ -53,8 +54,8 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
                 config.qdrant_collection,
             )
             app.state.retriever = Retriever(provider, store, config.cache_limit)
-            app.state.generator = LlamaCpp(
-                await client(str(config.llm_url), config.llm_timeout), config
+            app.state.generator = Generator(
+                LlamaCpp(await client(str(config.llm_url), config.llm_timeout), config), config
             )
             app.state.storage = storage
             app.state.settings = config

@@ -1,10 +1,25 @@
-from dataclasses import dataclass
 from datetime import datetime
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints
 
 from .base_rag import Filters, Source
+
+QueryText = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=2000, pattern=r"^[^\x00]+$"),
+]
+
+RefusalReason = Literal[
+    "no_results",
+    "context_limit",
+    "generation_limit",
+    "invalid_response",
+    "insufficient_evidence",
+    "invalid_citation",
+    "numeric_mismatch",
+]
 
 
 class Passage(Source):
@@ -34,6 +49,7 @@ class Answer(BaseModel):
     sources: list[Citation] = Field(
         description="Источники информации, использованные в ответе",
     )
+    reason: RefusalReason | None = Field(default=None, description="Причина отказа от ответа")
     insufficient_context: bool = Field(
         description="Не удалось сформировать проверенный ответ",
     )
@@ -51,20 +67,10 @@ class Hit(BaseModel):
     payload: Payload
 
 
-@dataclass
-class Result:
-    hit: Hit
-    passage: Passage
-
-
 class Search(Filters):
     """Запрос на семантический поиск по документам."""
 
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    query: str = Field(
-        min_length=1,
-        max_length=2000,
+    query: QueryText = Field(
         description="Текст поискового запроса",
     )
 
@@ -72,11 +78,7 @@ class Search(Filters):
 class Question(Filters):
     """Запрос на генерацию ответа по документам."""
 
-    model_config = ConfigDict(str_strip_whitespace=True)
-
-    question: str = Field(
-        min_length=1,
-        max_length=2000,
+    question: QueryText = Field(
         description="Вопрос пользователя",
     )
 

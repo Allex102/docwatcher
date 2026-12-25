@@ -1,4 +1,4 @@
-.PHONY: build up stop down logs migrate makemigration test test-integration test-ingestion vectors rag test-vectors test-rag lint format shell db hooks-install hooks
+.PHONY: all build-all test-all build up stop down logs migrate makemigration test test-integration test-ingestion vectors rag test-vectors test-rag lint format shell db hooks-install hooks
 
 export LOCAL_UID ?= $(shell id -u)
 export LOCAL_GID ?= $(shell id -g)
@@ -36,8 +36,21 @@ test-ingestion:
 vectors:
 	docker compose --profile vectors up --build --wait
 
-rag:
+rag: build-all
+
+build-all:
 	docker compose --profile vectors --profile rag up --build --wait
+
+test-all:
+	docker compose exec -T backend alembic current --check-heads
+	docker compose exec -T backend alembic check
+	docker compose exec -T -e API_PORT=8000 -e APP_ENV=testing \
+		-e RUN_POSTGRES_TESTS=1 -e RUN_STORAGE_TESTS=1 -e RUN_KAFKA_TESTS=1 \
+		-e RUN_VECTOR_TESTS=1 -e RUN_LLM_TESTS=1 \
+		backend pytest -p no:cacheprovider -ra
+
+all: build-all
+	$(MAKE) test-all
 
 test-vectors:
 	docker compose exec backend alembic current --check-heads

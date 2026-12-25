@@ -2,7 +2,17 @@ from .base_rag import Filters, Source
 from .documents import Details, Summary, Version
 from .ingestion import Message
 from .llm import Completion
-from .rag import Answer, Citation, HistoryItem, Hit, Passage, Payload, Question, Result, Search
+from .rag import (
+    Answer,
+    Citation,
+    HistoryItem,
+    Hit,
+    Passage,
+    Payload,
+    Question,
+    RefusalReason,
+    Search,
+)
 
 __all__ = [
     "Answer",
@@ -16,7 +26,7 @@ __all__ = [
     "Passage",
     "Payload",
     "Question",
-    "Result",
+    "RefusalReason",
     "Search",
     "Source",
     "Summary",

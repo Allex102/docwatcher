@@ -871,7 +871,8 @@ async def test_vector_rag_permissions_and_deletion(
 
     import httpx
 
-    from docwatcher.rag.llm import LlamaCpp
+    from docwatcher.llm.llama_cpp import LlamaCpp
+    from docwatcher.rag.generation import Generator
 
     url, embed, store = vector_document
     state = scenario.app.state
@@ -888,6 +889,8 @@ async def test_vector_rag_permissions_and_deletion(
     calls = []
 
     async def llama(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/apply-template":
+            return httpx.Response(404)
         if request.url.path == "/tokenize":
             return httpx.Response(200, json={"tokens": [1, 2, 3]})
         calls.append(request)
@@ -901,7 +904,7 @@ async def test_vector_rag_permissions_and_deletion(
         )
 
     async with AsyncClient(base_url="http://llama", transport=httpx.MockTransport(llama)) as llm:
-        state.generator = LlamaCpp(llm, state.settings)
+        state.generator = Generator(LlamaCpp(llm, state.settings), state.settings)
         response = await client.post(search, json=query)
         assert response.status_code == 200, response.text
         (passage,) = response.json()
@@ -933,3 +936,84 @@ async def test_vector_rag_permissions_and_deletion(
         assert response.status_code == 409, response.text
         assert (await client.get(history)).json() == []
         assert (await client.post(search, json=query)).json() == []
+
+
+@pytest.mark.parametrize("route,field", [("search", "query"), ("chat/completions", "question")])
+async def test_rag_nul_rejected(scenario: Scenario, route: str, field: str) -> None:
+    response = await scenario.client.post("/api/v1/" + route, json={field: "abc\0def"})
+    assert response.status_code == 422
+    assert (await scenario.client.get("/api/v1/chat/history")).json() == []
+
+
+@pytest.mark.skipif(os.getenv("RUN_VECTOR_TESTS") != "1", reason="Requires vectors profile")
+@pytest.mark.parametrize("change", ["version", "reindex"])
+async def test_vector_chat_waits_for_document_writer(
+    scenario: Scenario,
+    vector_document: tuple[str, Embeddings, Qdrant],
+    change: str,
+) -> None:
+    from docwatcher.rag.citations import validate_answer
+    from docwatcher.rag.generation import GeneratedAnswer
+    from docwatcher.schemas import Passage
+
+    url, embed, store = vector_document
+    state = scenario.app.state
+    state.retriever.store = store
+    client = scenario.client
+    bucket = scenario.storage.bucket
+    assert await worker.run_once(state.engine, bucket, embed, store)
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    class SlowModel:
+        async def generate(self, question: str, passages: list[Passage]) -> GeneratedAnswer:
+            started.set()
+            await resume.wait()
+            raw = '{"claims":[{"text":"Greeting","source":1,"quote":"hello"}]}'
+            return GeneratedAnswer(validate_answer(raw, passages), passages)
+
+    state.generator = SlowModel()
+    task = asyncio.create_task(
+        client.post("/api/v1/chat/completions", json={"question": "hello", "min_score": -1})
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 30)
+        async with state.session_factory.begin() as session:
+            repo = DocumentRepository(
+                session, UUID(client.headers["X-Tenant-ID"]), UUID(client.headers["X-User-ID"])
+            )
+            doc = await repo.get(UUID(url.rsplit("/", 1)[1]), lock=True)
+            if change == "version":
+                await repo.save(
+                    DocumentVersion(
+                        tenant_id=repo.tenant,
+                        document_id=doc.id,
+                        version=2,
+                        filename="new.txt",
+                        object_key=str(uuid4()),
+                        size_bytes=3,
+                        content_hash="new",
+                    )
+                )
+            else:
+                await repo.reindex(doc.id, bucket, state.settings)
+            await session.flush()
+            writer = await session.scalar(text("select pg_backend_pid()"))
+            resume.set()
+            # Commit only after PostgreSQL confirms the answer is blocked on this transaction.
+            async with asyncio.timeout(10), state.engine.connect() as conn:
+                while not await conn.scalar(
+                    text(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid)))"
+                    ),
+                    {"pid": writer},
+                ):
+                    assert not task.done()
+                    await asyncio.sleep(0.02)
+        response = await asyncio.wait_for(task, 10)
+        assert response.status_code == 409 and response.json()["code"] == "context_changed"
+        assert (await client.get("/api/v1/chat/history")).json() == []
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

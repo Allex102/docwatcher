@@ -1,119 +1,23 @@
 """Restrict vector search to authorized generations and hydrate text from PostgreSQL."""
 
 from itertools import batched
+from typing import Any
 from uuid import UUID
 
 import httpx
 from pydantic import TypeAdapter
-from sqlalchemy import Select, and_, select, true
-from sqlalchemy.orm import aliased
 
-from docwatcher.documents.enums import VersionStatus
-from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.service import DocumentService
+from docwatcher.dto.rag import Result
 from docwatcher.exceptions import SearchUnavailable
 from docwatcher.indexing.embeddings import TEI, Embeddings
 from docwatcher.indexing.qdrant import Qdrant, match
-from docwatcher.models import Document, DocumentChunk, DocumentVersion, VectorJob
-from docwatcher.schemas import Filters, Hit, Passage, Result
+from docwatcher.models import VectorJob
+from docwatcher.schemas import Filters, Hit
+
+from .repository import eligible, hydrate
 
 hits = TypeAdapter(list[Hit])
-
-
-def eligible(docs: DocumentService, filters: Filters) -> Select[tuple[UUID, UUID, str]]:
-    settings = docs.settings
-    if not settings.s3:
-        raise SearchUnavailable
-    newer = aliased(DocumentVersion)
-    return (
-        select(VectorJob.run_id, DocumentVersion.id, DocumentVersion.filename)
-        .select_from(Document)
-        .join(DocumentVersion, DocumentVersion.document_id == Document.id)
-        .join(VectorJob, VectorJob.version_id == DocumentVersion.id)
-        .where(
-            Document.tenant_id == docs.tenant,
-            Document.owner_id == docs.owner,
-            Document.deleting.is_(False),
-            Document.id == filters.document_id if filters.document_id else true(),
-            DocumentVersion.tenant_id == docs.tenant,
-            DocumentVersion.status == VersionStatus.INDEXED,
-            ~select(newer.id)
-            .where(newer.document_id == Document.id, newer.version > DocumentVersion.version)
-            .exists(),
-            VectorJob.tenant_id == docs.tenant,
-            VectorJob.document_id == Document.id,
-            VectorJob.bucket == settings.s3.bucket,
-            VectorJob.collection == settings.qdrant_collection,
-            VectorJob.model == settings.model_version,
-            VectorJob.available_at.is_(None),
-            VectorJob.cleanup.is_(False),
-        )
-    )
-
-
-async def hydrate(
-    repo: DocumentRepository,
-    docs: DocumentService,
-    filters: Filters,
-    candidates: list[Hit],
-    *,
-    lock: bool = False,
-) -> list[Result]:
-    if not candidates:
-        return []
-    stmt = (
-        eligible(docs, filters)
-        .add_columns(DocumentChunk)
-        .join(
-            DocumentChunk,
-            and_(
-                DocumentChunk.tenant_id == docs.tenant,
-                DocumentChunk.document_id == Document.id,
-                DocumentChunk.version == DocumentVersion.version,
-            ),
-        )
-        .where(DocumentChunk.id.in_([h.id for h in candidates]))
-    )
-    if lock:
-        # Serialize history insertion with the document tombstone. No model I/O under lock.
-        stmt = stmt.order_by(Document.id).with_for_update(read=True, of=Document)
-    rows = await repo.session.execute(stmt)
-    by_id = {chunk.id: (run, version, name, chunk) for run, version, name, chunk in rows}
-    results = []
-    for hit in candidates:
-        if hit.id not in by_id:
-            continue
-        run, version, name, chunk = by_id[hit.id]
-        if (
-            hit.payload.run_id != run
-            or hit.payload.version_id != version
-            or hit.payload.content_hash != chunk.content_hash
-            or (filters.format and chunk.attributes.get("format") != filters.format)
-        ):
-            continue
-        del by_id[hit.id]
-        url = f"/api/v1/documents/{chunk.document_id}/versions/{chunk.version}/download"
-        results.append(
-            Result(
-                hit,
-                Passage(
-                    document_id=chunk.document_id,
-                    version=chunk.version,
-                    filename=name,
-                    chunk_id=chunk.id,
-                    chunk_index=chunk.chunk_index,
-                    page_number=chunk.page_number,
-                    start_offset=chunk.start_offset,
-                    end_offset=chunk.end_offset,
-                    content=chunk.content,
-                    score=hit.score,
-                    download_url=url,
-                ),
-            )
-        )
-        if len(results) == filters.top_k:
-            break
-    return results
 
 
 class Retriever:
@@ -124,7 +28,11 @@ class Retriever:
 
     async def search(self, docs: DocumentService, query: str, filters: Filters) -> list[Result]:
         async with docs.transaction() as repo:
-            runs = list(await repo.session.scalars(eligible(docs, filters)))
+            runs = list(
+                await repo.session.scalars(
+                    eligible(docs, filters).with_only_columns(VectorJob.run_id)
+                )
+            )
         if not runs:
             return []
         settings = docs.settings
@@ -143,30 +51,50 @@ class Retriever:
         try:
             await self.provider.verify()
             (vector,) = await self.embed.encode([query], query=True)
-            candidates: list[Hit] = []
-            limit = filters.top_k * 3
-            for batch in batched(runs, 256):
-                allowed = {"key": "run_id", "match": {"any": [str(run) for run in batch]}}
-                response = await self.store.client.post(
-                    f"{self.store.path}/points/query",
-                    json={
+            candidates = await self._candidates(
+                runs, vector, conditions, threshold, filters.top_k * 3
+            )
+        except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+            raise SearchUnavailable from exc
+        async with docs.transaction() as repo:
+            return await hydrate(repo, docs, filters, candidates)
+
+    async def _candidates(
+        self,
+        runs: list[UUID],
+        vector: list[float],
+        conditions: list[dict[str, Any]],
+        threshold: float,
+        limit: int,
+    ) -> list[Hit]:
+        # Bound both the filter per search and the number of searches per round trip.
+        candidates: list[Hit] = []
+        for groups in batched(batched(runs, 256), 8):
+            searches = []
+            for group in groups:
+                allowed = {"key": "run_id", "match": {"any": [str(run) for run in group]}}
+                searches.append(
+                    {
                         "query": vector,
                         "filter": {"must": [*conditions, allowed]},
                         "score_threshold": threshold,
                         "limit": limit,
                         "with_payload": ["run_id", "version_id", "content_hash"],
                         "with_vector": False,
-                    },
+                    }
                 )
-                points = response.raise_for_status().json()["result"]["points"]
+            response = await self.store.client.post(
+                f"{self.store.path}/points/query/batch",
+                json={"searches": searches},
+            )
+            batches = response.raise_for_status().json()["result"]
+            for group, result in zip(groups, batches, strict=True):
+                permitted = set(group)
                 candidates.extend(
                     h
-                    for h in hits.validate_python(points)
-                    if h.score >= threshold and h.payload.run_id in batch
+                    for h in hits.validate_python(result["points"])
+                    if h.score >= threshold and h.payload.run_id in permitted
                 )
-                candidates.sort(key=lambda hit: hit.score, reverse=True)
-                del candidates[limit:]
-        except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
-            raise SearchUnavailable from exc
-        async with docs.transaction() as repo:
-            return await hydrate(repo, docs, filters, candidates)
+            candidates.sort(key=lambda hit: hit.score, reverse=True)
+            del candidates[limit:]
+        return candidates

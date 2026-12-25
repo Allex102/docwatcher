@@ -111,14 +111,25 @@ services:
 
   llama:
     profiles: [rag]
-    image: ghcr.io/ggml-org/llama.cpp:server-vulkan
+    image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-vulkan}
     devices:
       - /dev/dri:/dev/dri
     volumes:
-      - ./models:/models:ro
+      - type: bind
+        source: ./models/${LLM_FILE:-Qwen3-8B-Q4_K_M.gguf}
+        target: /models/model.gguf
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 4s
+      start_period: 3m
+      retries: 12
     command:
       - -m
-      - /llm/${LLM_FILE:-Qwen3-8B-Q4_K_M.gguf}
+      - /models/model.gguf
       - --alias
       - ${LLM_MODEL:-qwen3-8b}
       - --host
