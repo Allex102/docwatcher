@@ -21,6 +21,11 @@ class Completion(BaseModel):
     has_conflict: bool = Field(strict=True)
 
 
+class EvidenceSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    keep: list[int] = Field(min_length=2, max_length=8)
+
+
 class Usage(BaseModel):
     prompt_tokens: NonNegativeInt | None = None
     completion_tokens: NonNegativeInt | None = None

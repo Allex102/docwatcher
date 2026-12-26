@@ -75,6 +75,26 @@ def durations(text: str) -> set[tuple[str, str, str]]:
     return result
 
 
+def _restore_duration_units(text: str, quote: str) -> str:
+    """Keep the original distinction between working and calendar days."""
+    units: dict[tuple[str, str], set[str]] = {}
+    for number, qualifier, unit in _DURATION.findall(quote):
+        units.setdefault((number, unit.casefold()), set()).add(qualifier.casefold())
+
+    def restore(match: re.Match[str]) -> str:
+        number, qualifier, unit = match.groups()
+        options = units.get((number, unit.casefold()), set())
+        if not qualifier and len(options) == 1:
+            adjective = next(iter(options))
+            if re.fullmatch(
+                r"рабоч(?:ий|их|его|ая|ей|ие)|календарн(?:ый|ых|ого|ая|ой|ые)", adjective
+            ):
+                return f"{number} {adjective} {unit}"
+        return match.group()
+
+    return _DURATION.sub(restore, text)
+
+
 def validate_answer(raw: str, context: list[Passage], *, extractive: bool = False) -> Answer:
     try:
         completion = Completion.model_validate_json(raw)
@@ -99,7 +119,7 @@ def validate_answer(raw: str, context: list[Passage], *, extractive: bool = Fals
         sources.append(Citation(**source.model_dump(exclude={"content"}), quote=claim.quote))
         if extractive and re.search(r"\[\d+\]", claim.quote):
             return abstain("invalid_citation")
-        text = claim.quote if extractive else claim.text
+        text = claim.quote if extractive else _restore_duration_units(claim.text, claim.quote)
         lines.append(f"{text} [{number}]")
     if completion.has_conflict:
         documents = {source.document_id for source in sources}

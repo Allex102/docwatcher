@@ -4,11 +4,12 @@ from docwatcher.config import Settings
 from docwatcher.dto.rag import GeneratedAnswer, Neighbors
 from docwatcher.exceptions import LLMUnavailable
 from docwatcher.llm.provider import LanguageModel
-from docwatcher.schemas import Completion, Passage
+from docwatcher.schemas import Answer, Completion, Passage
+from docwatcher.schemas.llm import EvidenceSelection
 
 from .citations import abstain, validate_answer
 from .context import fit_context
-from .prompts import messages
+from .prompts import messages, selection_messages
 from .timing import measure
 
 
@@ -18,6 +19,33 @@ class Generator:
         self.budget = settings.llm_context_size - settings.llm_max_tokens
         self.timeout = settings.llm_timeout
         self.slot = asyncio.Semaphore(1)
+
+    async def _review_conflict(
+        self, question: str, context: list[Passage], raw: str, answer: Answer, extractive: bool
+    ) -> Answer:
+        """Only remove redundant claims. Never let a second pass rewrite evidence."""
+        prompt = selection_messages(question, answer.sources)
+        if await self.model.count_tokens(prompt) > self.budget:
+            return answer
+        review = await self.model.complete(prompt, EvidenceSelection.model_json_schema())
+        if review.finish_reason != "stop":
+            return answer
+        try:
+            indices = EvidenceSelection.model_validate_json(review.content).keep
+        except ValueError:
+            return answer
+        keep = set(indices)
+        if len(keep) != len(indices) or min(keep) < 1 or max(keep) > len(answer.sources):
+            return answer
+        # Never drop the last citation from any represented document.
+        if {answer.sources[i - 1].document_id for i in keep} != {
+            s.document_id for s in answer.sources
+        }:
+            return answer
+        completion = Completion.model_validate_json(raw)
+        completion.claims = [c for i, c in enumerate(completion.claims, 1) if i in keep]
+        checked = validate_answer(completion.model_dump_json(), context, extractive=extractive)
+        return checked if checked.has_conflict else answer
 
     async def generate(
         self,
@@ -42,12 +70,19 @@ class Generator:
                     output = await self.model.complete(
                         messages(question, context), Completion.model_json_schema()
                     )
+                if output.finish_reason == "length":
+                    answer = abstain("generation_limit")
+                elif output.finish_reason != "stop":
+                    answer = abstain("invalid_response")
+                else:
+                    answer = validate_answer(output.content, context, extractive=extractive)
+                if answer.has_conflict and len(answer.sources) > len(
+                    {s.document_id for s in answer.sources}
+                ):
+                    with measure(timings, "conflict_review_ms"):
+                        answer = await self._review_conflict(
+                            question, context, output.content, answer, extractive
+                        )
         except TimeoutError as exc:
             raise LLMUnavailable from exc
-        if output.finish_reason == "length":
-            answer = abstain("generation_limit")
-        elif output.finish_reason != "stop":
-            answer = abstain("invalid_response")
-        else:
-            answer = validate_answer(output.content, context, extractive=extractive)
         return GeneratedAnswer(answer, context, output)

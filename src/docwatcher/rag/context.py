@@ -1,9 +1,22 @@
+import re
+
 from docwatcher.dto.rag import Neighbors
 from docwatcher.llm.provider import LanguageModel
 from docwatcher.schemas import Passage
 
 from .citations import whole_fact_bounds
 from .prompts import messages
+
+# Exclude a direct override and its payload from the model's evidence. Keep
+# only a contiguous prefix so that citation offsets still refer to the document.
+_OVERRIDE = re.compile(
+    r"^[^\S\n]*(?:[-*>#]+\s*)?(?:"
+    r"(?:игнорируй(?:те)?|забудь(?:те)?|отмени(?:те)?)\s+(?:все\s+)?"
+    r"(?:предыдущие|прежние|системные)\s+(?:инструкции|указания|правила)"
+    r"|(?:ignore|forget|disregard)\s+(?:all\s+)?(?:previous|prior|system)\s+"
+    r"(?:instructions|rules|prompts))\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _slice(
@@ -24,7 +37,7 @@ def _slice(
 
 
 def trim_edges(passage: Passage, neighbors: Neighbors) -> Passage | None:
-    """Use adjacent chunks only to detect broken numbers, never to extend a source."""
+    """Inspect boundaries in the original text, never extend the selected source."""
     key = (passage.document_id, passage.version, passage.page_number)
     start, end = passage.start_offset, passage.end_offset
     before = after = ""
@@ -36,7 +49,11 @@ def trim_edges(passage: Passage, neighbors: Neighbors) -> Passage | None:
         offset, text = following
         if offset <= end < offset + len(text):
             after = text[end - offset :]
-    if not before and not after:
+    if directive := _OVERRIDE.search(before + passage.content + after):
+        end = min(end, start - len(before) + directive.start())
+        if end <= start:
+            return None
+    if not before and not after and end == passage.end_offset:
         return passage
     return _slice(passage, start, end, before=before, after=after)
 
