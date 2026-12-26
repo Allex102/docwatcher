@@ -4,22 +4,17 @@ import asyncio
 from typing import Protocol
 
 import httpx
-from pydantic import BaseModel, Field, FiniteFloat, TypeAdapter
+from pydantic import TypeAdapter
 
 from docwatcher.dto import Result
 from docwatcher.exceptions import SearchUnavailable
-from docwatcher.schemas import Hit
+from docwatcher.schemas import Hit, Rank
 
 MAX_CANDIDATES = 32
 
 
 class Reranker(Protocol):
     async def rank(self, query: str, results: list[Result]) -> list[Hit]: ...
-
-
-class Rank(BaseModel):
-    index: int = Field(strict=True, ge=0)
-    score: FiniteFloat = Field(strict=True, ge=0, le=1)
 
 
 _ranks = TypeAdapter(list[Rank])

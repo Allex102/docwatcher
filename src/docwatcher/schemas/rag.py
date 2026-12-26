@@ -100,3 +100,8 @@ class HistoryItem(BaseModel):
     created_at: datetime = Field(description="Дата и время создания")
     question: str = Field(description="Вопрос пользователя")
     response: Answer = Field(description="Сохранённый ответ с цитатами")
+
+
+class Rank(BaseModel):
+    index: int = Field(strict=True, ge=0)
+    score: FiniteFloat = Field(strict=True, ge=0, le=1)

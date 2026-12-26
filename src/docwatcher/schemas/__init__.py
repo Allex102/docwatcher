@@ -10,6 +10,7 @@ from .rag import (
     Passage,
     Payload,
     Question,
+    Rank,
     RefusalReason,
     Search,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "Passage",
     "Payload",
     "Question",
+    "Rank",
     "RefusalReason",
     "Search",
     "Source",
