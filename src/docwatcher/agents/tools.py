@@ -1,40 +1,22 @@
 from collections.abc import Awaitable, Callable
 from itertools import zip_longest
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, ConfigDict, Field
 
 from docwatcher.dto import Result
 from docwatcher.exceptions import ContextChanged, LLMUnavailable
 from docwatcher.rag.context import trim_edges
 from docwatcher.rag.query import comparison_query
 from docwatcher.schemas import Question
-from docwatcher.schemas.rag import QueryText
+
+from .schemas import DocumentArgs, Empty, RelatedArgs, SearchArgs
 
 if TYPE_CHECKING:
     from docwatcher.rag.service import RAGService
 
 type Observation = list[dict[str, object]]
-Reference = Annotated[int, Field(ge=1, le=100)]
-
-
-class Empty(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class DocumentArgs(Empty):
-    document: Reference
-
-
-class SearchArgs(Empty):
-    query: QueryText
-    document: Reference | None = None
-
-
-class RelatedArgs(Empty):
-    chunk: Reference
 
 
 class DocumentTools:

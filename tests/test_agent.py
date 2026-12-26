@@ -8,7 +8,8 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from docwatcher.agents.graph import MAX_CALLS, retrieve
+from docwatcher.agents.enums import AgentVars
+from docwatcher.agents.graph import retrieve
 from docwatcher.config import Settings
 from docwatcher.exceptions import ContextChanged, Forbidden, LLMUnavailable
 from docwatcher.llm.llama_cpp import LlamaCpp
@@ -134,7 +135,7 @@ async def test_agent_interleaves_subquestions_and_caps_calls() -> None:
     q = Question(question="q", top_k=2, agentic=True, rerank=True, mode="hybrid")
     assert await retrieve(service, q, {}, calls) == [a, c]
     service.repo.hydrate.assert_awaited_once_with(q, [a.hit, c.hit])
-    assert len(calls) == service.generator.model.plan.await_count == MAX_CALLS
+    assert len(calls) == service.generator.model.plan.await_count == AgentVars.MAX_CALLS
     assert all(call.args[1] == q for call in service.retrieve.await_args_list)
 
 
