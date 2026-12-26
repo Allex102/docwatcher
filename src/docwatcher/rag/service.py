@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -15,6 +16,7 @@ from .query import keyword_queries, preprocess
 from .repository import RAGRepository
 from .reranking import MAX_CANDIDATES, Reranker
 from .retrieval import Retriever
+from .timing import measure
 
 logger = logging.getLogger("docwatcher.requests.rag")
 
@@ -42,27 +44,51 @@ class RAGService:
                 self.docs.owner,
             )
 
-    async def _retrieve(self, query: str, filters: Filters) -> list[Result]:
-        query = preprocess(query)
+    async def _retrieve(
+        self, query: str, filters: Filters, timings: dict[str, float]
+    ) -> list[Result]:
+        with measure(timings, "query_rewriting_ms"):
+            query = preprocess(query)
+            terms = keyword_queries(query) if filters.mode != "semantic" else []
         limit = filters.top_k * 3
-        candidates: list[Hit] = []
-        if filters.mode != "keyword":
+
+        async def lexical() -> list[Hit]:
+            with measure(timings, "keyword_search_ms"):
+                async with self.transaction() as repo:
+                    return await repo.keyword_search(terms, filters, limit)
+
+        if filters.mode == "keyword":
+            candidates = await lexical()
+        else:
             async with self.transaction() as repo:
                 runs = await repo.eligible_runs(filters)
             if not runs:
                 return []
-            candidates = await self.retriever.search(
-                query, filters, runs, tenant=self.docs.tenant, settings=self.docs.settings
+            # No open SQL transaction during embedding or Qdrant requests.
+            vector = self.retriever.search(
+                query,
+                filters,
+                runs,
+                tenant=self.docs.tenant,
+                settings=self.docs.settings,
+                timings=timings,
             )
+            if filters.mode == "semantic":
+                candidates = await vector
+            else:
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        semantic = group.create_task(vector)
+                        keyword = group.create_task(lexical())
+                except ExceptionGroup as errors:
+                    # Preserve the API's normal 403/503 handlers after sibling cancellation.
+                    if len(errors.exceptions) == 1:
+                        raise errors.exceptions[0] from errors
+                    raise
+                with measure(timings, "fusion_ms"):
+                    candidates = reciprocal_rank_fusion(semantic.result(), keyword.result())
 
         async with self.transaction() as repo:
-            if filters.mode != "semantic":
-                lexical = await repo.keyword_search(keyword_queries(query), filters, limit)
-                candidates = (
-                    reciprocal_rank_fusion(candidates, lexical)
-                    if filters.mode == "hybrid"
-                    else lexical
-                )
             results = await repo.hydrate(filters, candidates)
 
         if not filters.rerank or not results:
@@ -71,21 +97,44 @@ class RAGService:
             raise SearchUnavailable
         # Cross-encoder sees only authorized text. Release the connection during inference
         # and recheck permissions and generations before returning any text.
-        ranked = await self.reranker.rank(query, results[: min(limit, MAX_CANDIDATES)])
+        with measure(timings, "reranking_ms"):
+            ranked = await self.reranker.rank(query, results[: min(limit, MAX_CANDIDATES)])
         async with self.transaction() as repo:
             current = await repo.hydrate(filters, ranked)
         return current[: filters.top_k]
 
     async def search(self, request: Search) -> list[Passage]:
-        results = await self._retrieve(request.query, request)
+        timings: dict[str, float] = {}
+        with measure(timings, "retrieval_ms"):
+            results = await self._retrieve(request.query, request, timings)
+        logger.info(
+            json.dumps(
+                {
+                    "event": "search_completed",
+                    "mode": request.mode,
+                    "rerank": request.rerank,
+                    "retrieved_chunks": len(results),
+                    **timings,
+                }
+            )
+        )
         return [r.passage for r in results]
 
     async def answer(self, request: Question) -> Answer:
         started = perf_counter()
-        results = await self._retrieve(request.question, request)
+        timings: dict[str, float] = {}
+        results = await self._retrieve(request.question, request, timings)
+        adjacent = None
+        if any(r.chunk_count > 1 for r in results):
+            async with self.transaction() as repo:
+                adjacent = await repo.context_neighbors(request, results)
         retrieved = perf_counter()
         generated = await self.generator.generate(
-            request.question, [r.passage for r in results], extractive=request.extractive
+            request.question,
+            [r.passage for r in results],
+            extractive=request.extractive,
+            adjacent=adjacent,
+            timings=timings,
         )
         finished = perf_counter()
         # Compare the original chunks, even when only a slice fit the prompt.
@@ -101,6 +150,7 @@ class RAGService:
             json.dumps(
                 {
                     "event": "rag_completed",
+                    **timings,
                     "mode": request.mode,
                     "rerank": request.rerank,
                     "extractive": request.extractive,

@@ -8,7 +8,6 @@ from pydantic import ValidationError
 
 from docwatcher import __version__
 from docwatcher.config import Settings
-from docwatcher.dto import Result
 from docwatcher.exceptions import SearchUnavailable
 from docwatcher.main import create_app
 from docwatcher.rag.citations import validate_answer
@@ -16,20 +15,8 @@ from docwatcher.rag.fusion import reciprocal_rank_fusion
 from docwatcher.rag.query import keyword_queries, preprocess, rewrite_keywords
 from docwatcher.rag.reranking import TEIReranker
 from docwatcher.rag.retrieval import Retriever
-from docwatcher.schemas import Filters, Hit, Payload, Question, Search
-from tests.test_rag import passage
-
-
-def result(content: str) -> Result:
-    item = passage(content)
-    return Result(
-        Hit(
-            id=item.chunk_id,
-            score=item.score,
-            payload=Payload(run_id=uuid4(), version_id=uuid4(), content_hash="hash"),
-        ),
-        item,
-    )
+from docwatcher.schemas import Filters, Question, Search
+from tests.rag_samples import passage, result
 
 
 def test_api_contract() -> None:
@@ -111,11 +98,16 @@ async def test_page_range_reaches_qdrant() -> None:
         base_url="http://test", transport=httpx.MockTransport(request)
     ) as client:
         retriever = Retriever(provider, Mock(client=client, path="/collections/test"), 1)
+        timings: dict[str, float] = {}
         filters = Search(query="hello", page_from=2, page_to=4, format="pdf")
         assert (
-            await retriever.search("hello", filters, [uuid4()], tenant=uuid4(), settings=settings)
+            await retriever.search(
+                "hello", filters, [uuid4()], tenant=uuid4(), settings=settings, timings=timings
+            )
             == []
         )
+
+        assert timings.keys() == {"embedding_ms", "vector_search_ms"}
 
 
 async def test_rerank_maps_indices_and_ignores_returned_text() -> None:
@@ -203,3 +195,60 @@ def test_extractive_quote_cannot_forge_a_citation() -> None:
         {"claims": [{"source": 1, "quote": quote, "text": "См. документ."}], "has_conflict": False}
     )
     assert validate_answer(raw, [passage(quote)], extractive=True).reason == "invalid_citation"
+
+
+async def test_hybrid_branches_run_concurrently_and_release_connections(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import logging
+    from contextlib import asynccontextmanager
+
+    from docwatcher.rag.service import RAGService
+
+    vector_started, sql_started = asyncio.Event(), asyncio.Event()
+    item = result("private document")
+    active = 0
+
+    async def vector(*args, **kwargs):
+        vector_started.set()
+        await sql_started.wait()
+        return [item.hit]
+
+    async def keyword(*args):
+        sql_started.set()
+        await vector_started.wait()
+        return [item.hit]
+
+    repo = Mock(
+        eligible_runs=AsyncMock(return_value=[item.hit.payload.run_id]),
+        keyword_search=keyword,
+        hydrate=AsyncMock(return_value=[item]),
+    )
+
+    @asynccontextmanager
+    async def transaction():
+        nonlocal active
+        active += 1
+        assert active == 1
+        try:
+            yield repo
+        finally:
+            active -= 1
+
+    async def rank(*args):
+        assert active == 0
+        return [item.hit]
+
+    service = RAGService(Mock(), Mock(search=vector), Mock(), Mock(rank=rank))
+    monkeypatch.setattr(service, "transaction", transaction)
+    with caplog.at_level(logging.INFO, logger="docwatcher.requests.rag"):
+        async with asyncio.timeout(2):
+            await service.search(Search(query="private question", mode="hybrid", rerank=True))
+    assert active == 0
+    event = json.loads(caplog.records[-1].getMessage())
+    assert event["event"] == "search_completed"
+    for stage in ("query_rewriting_ms", "keyword_search_ms", "fusion_ms", "reranking_ms"):
+        assert event[stage] >= 0
+    assert "private" not in caplog.text

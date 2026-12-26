@@ -15,22 +15,7 @@ from docwatcher.rag.context import fit_context, uncovered
 from docwatcher.rag.generation import Generator
 from docwatcher.rag.prompts import messages
 from docwatcher.schemas import Passage, Question, Search
-
-
-def passage(content: str = "Отпуск длится 28 дней.") -> Passage:
-    return Passage(
-        document_id=uuid4(),
-        version=1,
-        chunk_id=uuid4(),
-        filename="rules.txt",
-        page_number=2,
-        chunk_index=0,
-        start_offset=0,
-        end_offset=len(content),
-        download_url="/download",
-        score=0.93,
-        content=content,
-    )
+from tests.rag_samples import passage, result
 
 
 @pytest.mark.parametrize(
@@ -286,22 +271,9 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
     from contextlib import nullcontext
     from unittest.mock import AsyncMock, Mock, patch
 
-    from docwatcher.dto import Result
     from docwatcher.llm.provider import Generation
     from docwatcher.rag.repository import RAGRepository
     from docwatcher.rag.service import RAGService
-    from docwatcher.schemas import Hit, Payload
-
-    def result(content: str) -> Result:
-        p = passage(content)
-        return Result(
-            Hit(
-                id=p.chunk_id,
-                score=p.score,
-                payload=Payload(run_id=uuid4(), version_id=uuid4(), content_hash="hash"),
-            ),
-            p,
-        )
 
     first, second = result("private excerpt"), result("omitted text")
     hits = [first.hit, second.hit]
@@ -340,6 +312,7 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
     repo.hydrate.assert_awaited_once_with(request, hits)
     repo.save_turn.assert_awaited_once_with(request, [first], answer)
     event = json.loads(caplog.records[-1].getMessage())
+    assert event["context_build_ms"] >= 0 and event["llm_ms"] >= 0
     assert event["retrieved_chunks"] == 2 and event["context_chunks"] == 1
     assert (event["prompt_tokens"], event["completion_tokens"], event["tokens_per_second"]) == (
         50,

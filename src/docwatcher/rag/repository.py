@@ -1,12 +1,12 @@
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Select, and_, func, select, text, true
+from sqlalchemy import ColumnElement, Select, and_, func, select, text, true, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
-from docwatcher.dto import Result
+from docwatcher.dto.rag import Neighbors, Result
 from docwatcher.exceptions import ContextChanged, SearchUnavailable
 from docwatcher.models import ChatTurn, Document, DocumentChunk, DocumentVersion, VectorJob
 from docwatcher.models.ingestion import CHUNK_TSVECTOR
@@ -115,14 +115,21 @@ class RAGRepository:
     async def hydrate(self, filters: Filters, candidates: list[Hit]) -> list[Result]:
         if not candidates:
             return []
-        stmt = self._chunks(filters).where(DocumentChunk.id.in_([h.id for h in candidates]))
+        stmt = (
+            self._chunks(filters)
+            .add_columns(DocumentVersion.chunk_count)
+            .where(DocumentChunk.id.in_([h.id for h in candidates]))
+        )
         rows = await self.session.execute(stmt)
-        by_id = {chunk.id: (run, version, name, chunk) for run, version, name, chunk in rows}
+        by_id = {
+            chunk.id: (run, version, name, chunk, count)
+            for run, version, name, chunk, count in rows
+        }
         results = []
         for hit in candidates:
             if hit.id not in by_id:
                 continue
-            run, version, name, chunk = by_id[hit.id]
+            run, version, name, chunk, count = by_id[hit.id]
             if (
                 hit.payload.run_id != run
                 or hit.payload.version_id != version
@@ -148,9 +155,31 @@ class RAGRepository:
                         score_type=hit.score_type,
                         download_url=url,
                     ),
+                    chunk_count=count,
                 )
             )
         return results
+
+    async def context_neighbors(self, request: Question, results: list[Result]) -> Neighbors:
+        """One scoped lookup for missing neighbors, including older fixed-size chunks."""
+        selected = {(r.hit.payload.run_id, r.passage.chunk_index) for r in results}
+        missing = {
+            (r.hit.payload.run_id, index)
+            for r in results
+            for index in (r.passage.chunk_index - 1, r.passage.chunk_index + 1)
+            if 0 <= index < r.chunk_count
+        } - selected
+        if not missing:
+            return {}
+        stmt = (
+            self._chunks(request)
+            .with_only_columns(DocumentChunk)
+            .where(tuple_(VectorJob.run_id, DocumentChunk.chunk_index).in_(missing))
+        )
+        return {
+            (c.document_id, c.version, c.page_number, c.chunk_index): (c.start_offset, c.content)
+            for c in await self.session.scalars(stmt)
+        }
 
     async def save_turn(self, request: Question, results: list[Result], answer: Answer) -> None:
         document_ids = {r.passage.document_id for r in results}

@@ -1,13 +1,19 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
+from uuid import UUID
 
 from docwatcher.llm.provider import Generation
 from docwatcher.schemas import Answer, Hit, Passage
+
+# Document, version, page and chunk index -> page offset and original text.
+type Neighbors = Mapping[tuple[UUID, int, int | None, int], tuple[int, str]]
 
 
 @dataclass
 class Result:
     hit: Hit
     passage: Passage
+    chunk_count: int = 1
 
 
 @dataclass

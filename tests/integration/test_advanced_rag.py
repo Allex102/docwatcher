@@ -3,6 +3,7 @@
 import json
 import os
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -35,7 +36,14 @@ pytestmark = [
 ]
 
 
-Corpus = tuple[httpx.AsyncClient, list[Hit], Mock, Mock, async_sessionmaker[AsyncSession]]
+@dataclass
+class Corpus:
+    api: httpx.AsyncClient
+    hits: list[Hit]
+    vector: Mock
+    ranker: Mock
+    factory: async_sessionmaker[AsyncSession]
+    model: Mock
 
 
 @pytest.fixture
@@ -155,16 +163,16 @@ async def corpus() -> AsyncIterator[Corpus]:
             ),
         )
         app.state.generator = Generator(model, config)
-        yield client, hits, vector, ranker, factory
+        yield Corpus(client, hits, vector, ranker, factory, model)
 
 
 async def test_advanced_keyword_scope_and_history(corpus: Corpus) -> None:
-    api, hits, vector, _, factory = corpus
+    api = corpus.api
     args = {"query": "Подскажите, пожалуйста, об отпусках", "mode": "keyword"}
     response = await api.post("search", json=args)
     assert response.status_code == 200, response.text
     (item,) = response.json()
-    assert item["chunk_id"] == str(hits[0].id) and item["score_type"] == "keyword"
+    assert item["chunk_id"] == str(corpus.hits[0].id) and item["score_type"] == "keyword"
     excluded: list[dict[str, object]] = [
         {"filename": "order.pdf"},
         {"page_from": 3},
@@ -193,9 +201,9 @@ async def test_advanced_keyword_scope_and_history(corpus: Corpus) -> None:
     ):
         multi = await api.post("search", json={"query": query, "mode": "keyword"})
         assert {row["filename"] for row in multi.json()} == {"policy.pdf", "order.pdf"}
-    vector.search.assert_not_awaited()
+    corpus.vector.search.assert_not_awaited()
     # A newly uploaded version invalidates the old index even before ingestion.
-    async with factory.begin() as session:
+    async with corpus.factory.begin() as session:
         doc = await session.get(Document, UUID(item["document_id"]))
         assert doc is not None
         session.add(
@@ -213,25 +221,25 @@ async def test_advanced_keyword_scope_and_history(corpus: Corpus) -> None:
 
 
 async def test_advanced_hybrid_rerank_rechecks_generation(corpus: Corpus) -> None:
-    api, hits, vector, ranker, factory = corpus
+    api = corpus.api
     args = {"query": "Отпуск", "mode": "hybrid"}
     response = await api.post("search", json=args)
     assert response.status_code == 200, response.text
     assert [r["filename"] for r in response.json()] == ["order.pdf", "policy.pdf"]
     assert {r["score_type"] for r in response.json()} == {"rrf"}
-    assert hits[2].payload.run_id not in vector.search.await_args.args[2]
+    assert corpus.hits[2].payload.run_id not in corpus.vector.search.await_args.args[2]
 
     async def reindex(query: str, results: list[Result]) -> list[Hit]:
         assert [r.passage.filename for r in results] == ["order.pdf", "policy.pdf"]
-        async with factory.begin() as session:
+        async with corpus.factory.begin() as session:
             await session.execute(
                 update(VectorJob)
-                .where(VectorJob.run_id == hits[0].payload.run_id)
+                .where(VectorJob.run_id == corpus.hits[0].payload.run_id)
                 .values(run_id=uuid4())
             )
         return [r.hit.model_copy(update={"score_type": "rerank"}) for r in reversed(results)]
 
-    ranker.rank.side_effect = reindex
+    corpus.ranker.rank.side_effect = reindex
     response = await api.post("search", json={**args, "rerank": True, "top_k": 1})
     assert response.status_code == 200, response.text
     assert [r["filename"] for r in response.json()] == ["order.pdf"]
@@ -239,8 +247,8 @@ async def test_advanced_hybrid_rerank_rechecks_generation(corpus: Corpus) -> Non
 
 
 async def test_advanced_reranker_failure_is_explicit(corpus: Corpus) -> None:
-    api, _, _, ranker, _ = corpus
-    ranker.rank.side_effect = SearchUnavailable
+    api = corpus.api
+    corpus.ranker.rank.side_effect = SearchUnavailable
     args = {"mode": "keyword", "rerank": True}
     for path, key in [("search", "query"), ("chat/completions", "question")]:
         response = await api.post(path, json={**args, key: "Отпуск"})
@@ -248,4 +256,51 @@ async def test_advanced_reranker_failure_is_explicit(corpus: Corpus) -> None:
         assert response.json()["code"] == "search_unavailable"
     assert (await api.get("chat/history")).json() == []
     assert (await api.post("search", json={**args, "query": "несуществующий"})).json() == []
-    assert ranker.rank.await_count == 2
+    assert corpus.ranker.rank.await_count == 2
+
+
+async def test_advanced_one_hit_cannot_cite_number_split_by_indexing(corpus: Corpus) -> None:
+    api = corpus.api
+    text = "7 календарных дней."
+    async with corpus.factory.begin() as s:
+        first = await s.get(DocumentChunk, corpus.hits[0].id)
+        version = await s.get(DocumentVersion, corpus.hits[0].payload.version_id)
+        assert first and version
+        version.chunk_count = 2
+        first.content = "Отпуск на 3"
+        first.end_offset = len(first.content)
+        s.add(
+            DocumentChunk(
+                id=uuid4(),
+                tenant_id=first.tenant_id,
+                document_id=first.document_id,
+                version=first.version,
+                chunk_index=1,
+                page_number=2,
+                start_offset=first.end_offset,
+                end_offset=first.end_offset + len(text),
+                content=text,
+                content_hash="second",
+                attributes={"format": "pdf"},
+            )
+        )
+    corpus.model.complete.return_value = Generation(
+        json.dumps({"claims": [{"source": 1, "quote": text, "text": text}], "has_conflict": False}),
+        "stop",
+    )
+    response = await api.post(
+        "chat/completions",
+        json={"question": "календарных", "mode": "keyword", "top_k": 1, "extractive": True},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["reason"] == "invalid_citation"
+    prompt = json.loads(corpus.model.complete.await_args.args[0][1]["content"])
+    assert [p["content"] for p in prompt["passages"]] == [" календарных дней."]
+
+
+async def test_advanced_hybrid_propagates_unavailable(corpus: Corpus) -> None:
+    api = corpus.api
+    corpus.vector.search.side_effect = SearchUnavailable
+    response = await api.post("search", json={"query": "отпуск", "mode": "hybrid"})
+    assert response.status_code == 503
+    assert response.json()["code"] == "search_unavailable"

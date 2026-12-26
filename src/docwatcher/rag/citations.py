@@ -10,8 +10,9 @@ from docwatcher.schemas import Answer, Citation, Completion, Passage, RefusalRea
 _FACT = re.compile(
     r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}"
     r"|\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4})?"
-    r"|(?:[$€₽]\s*)?[+-]?\d+(?:[ \u00a0\u202f]\d{3}\b)*(?:[.,]\d+)?"
-    r"(?:\s*(?:%|₽|€|\$|руб(?:ль|ля|лей)?\b|доллар(?:а|ов)?\b|евро\b|usd\b|eur\b|rub\b|процент(?:а|ов)?\b))?)"
+    r"|(?:[$€₽]\s*)?[+−-]?\d+(?:[ \u00a0\u202f]\d{3}\b)*(?:[.,]\d+)?"
+    r"(?:\s*(?:%|₽|€|\$|руб(?:ль|ля|лей)?\b|доллар(?:а|ов)?\b|евро\b|usd\b|eur\b|rub\b|процент(?:а|ов)?\b))?)",
+    re.IGNORECASE,
 )
 
 
@@ -21,6 +22,18 @@ def _normalized(text: str) -> str:
 
 def facts(text: str) -> set[str]:
     return {"".join(m.split()).replace(",", ".") for m in _FACT.findall(_normalized(text))}
+
+
+def whole_fact_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """Shrink a slice to exclude partial facts. Offsets refer to unnormalized text."""
+    for match in _FACT.finditer(text):
+        if match.start() >= end:
+            break
+        if match.start() < start < match.end():
+            start = match.end()
+        if match.start() < end < match.end():
+            end = match.start()
+    return start, end
 
 
 def _whole_numbers(quote: str, content: str) -> bool:

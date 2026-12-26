@@ -1,11 +1,13 @@
-"""Reproduce the eight Altair questions against the configured models and indexer."""
+"""Evaluate retrieval separately from the eight Altair chat scenarios."""
 
 import asyncio
 import json
 import logging
 import os
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from statistics import mean
+from time import perf_counter
 from uuid import UUID, uuid4
 
 import httpx
@@ -17,10 +19,11 @@ from docwatcher.main import create_app
 from docwatcher.models import Membership, Tenant, User
 from docwatcher.schemas import Answer, Passage
 from tests.rag_quality import CASES, DOCUMENTS, evaluate
+from tests.retrieval_quality import QUERIES, Scores, corpus, report, score_at_five
 
 
-async def upload(api: httpx.AsyncClient, cleanup: AsyncExitStack, name: str) -> UUID:
-    response = await api.post("/documents", files={"file": (name, DOCUMENTS[name].encode())})
+async def upload(api: httpx.AsyncClient, cleanup: AsyncExitStack, name: str, data: bytes) -> UUID:
+    response = await api.post("/documents", files={"file": (name, data)})
     doc = UUID(response.raise_for_status().json()["document_id"])
     path = f"/documents/{doc}"
 
@@ -28,44 +31,25 @@ async def upload(api: httpx.AsyncClient, cleanup: AsyncExitStack, name: str) -> 
         (await api.delete(path)).raise_for_status()
 
     cleanup.push_async_callback(remove)
+    return doc
+
+
+async def wait_indexed(api: httpx.AsyncClient, doc: UUID) -> None:
+    path = f"/documents/{doc}"
     async with asyncio.timeout(150):
         while True:
             version = (await api.get(path)).raise_for_status().json()["versions"][0]
             assert version["status"] != "failed", version
             if version["status"] == "indexed":
-                return doc
+                return
             await asyncio.sleep(0.5)
 
 
-@pytest.mark.postgres
-@pytest.mark.skipif(os.getenv("RUN_LLM_TESTS") != "1", reason="Requires the complete RAG stack")
-@pytest.mark.parametrize(
-    "advanced",
-    [False, True] if os.getenv("RUN_RERANK_TESTS") == "1" else [False],
-    ids=lambda enabled: "advanced" if enabled else "semantic",
-)
-async def test_rag_quality(
-    advanced: bool, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
-) -> None:
-    config = Settings()
-    mode = "hybrid" if advanced else "semantic"
-    filters = {"top_k": 5, "mode": mode, "rerank": advanced}
-    with capsys.disabled():
-        print(
-            f"\n{mode} rerank={advanced} {config.llm_model}  context={config.llm_context_size}  min_score={config.rag_min_score}"
-        )
+@asynccontextmanager
+async def quality_api(config: Settings) -> AsyncIterator[tuple[httpx.AsyncClient, AsyncExitStack]]:
     assert config.app_env == "testing"
     app = create_app(config)
     tenant, user = uuid4(), uuid4()
-    ids: dict[str, UUID] = {}
-    recalls: list[float] = []
-    precisions: list[float] = []
-    reciprocal_ranks: list[float] = []
-    retrieval_ms: list[int] = []
-    timings: list[int] = []
-    failures = []
-    scores: dict[str, list[bool]] = {}
-    logger = logging.getLogger("docwatcher.requests.rag")
     async with (
         app.router.lifespan_context(app),
         httpx.AsyncClient(
@@ -89,35 +73,55 @@ async def test_rag_quality(
                 await session.execute(delete(Tenant).where(Tenant.id == tenant))
 
         cleanup.push_async_callback(remove_account)
+        yield api, cleanup
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(os.getenv("RUN_LLM_TESTS") != "1", reason="Requires the complete RAG stack")
+@pytest.mark.parametrize(
+    "advanced",
+    [False, True] if os.getenv("RUN_RERANK_TESTS") == "1" else [False],
+    ids=lambda enabled: "advanced" if enabled else "semantic",
+)
+async def test_rag_quality(
+    advanced: bool, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = Settings()
+    mode = "hybrid" if advanced else "semantic"
+    filters = {"top_k": 5, "mode": mode, "rerank": advanced}
+    with capsys.disabled():
+        print(
+            f"\n{mode} rerank={advanced} {config.llm_model}  context={config.llm_context_size}  min_score={config.rag_min_score}"
+        )
+    ids: dict[str, UUID] = {}
+    ranking: list[Scores] = []
+    retrieval_ms: list[int] = []
+    timings: list[int] = []
+    failures = []
+    scores: dict[str, list[bool]] = {}
+    logger = logging.getLogger("docwatcher.requests.rag")
+    async with quality_api(config) as (api, cleanup):
         caplog.set_level(logging.INFO, logger=logger.name)
         logger.addHandler(caplog.handler)
         cleanup.callback(logger.removeHandler, caplog.handler)
         for name in ("vacation.txt", "bonus.txt", "security.txt"):
-            ids[name] = await upload(api, cleanup, name)
+            ids[name] = await upload(api, cleanup, name, DOCUMENTS[name].encode())
+
+        for doc in ids.values():
+            await wait_indexed(api, doc)
 
         for case in CASES:
             # Add injection and conflict only when their scenarios start.
             for name in case.expected:
                 if name not in ids:
-                    ids[name] = await upload(api, cleanup, name)
+                    ids[name] = await upload(api, cleanup, name, DOCUMENTS[name].encode())
+                    await wait_indexed(api, ids[name])
             result = await api.post("/search", json={"query": case.question, **filters})
             hits = [Passage.model_validate(p) for p in result.raise_for_status().json()]
             assert all(p.score_type == ("rerank" if advanced else "cosine") for p in hits)
             expected = {ids[name] for name in case.expected}
-            found = expected.intersection(p.document_id for p in hits)
             if expected:
-                recalls.append(len(found) / len(expected))
-                precisions.append(len(found) / 5)
-                reciprocal_ranks.append(
-                    next(
-                        (
-                            1 / rank
-                            for rank, hit in enumerate(hits, 1)
-                            if hit.document_id in expected
-                        ),
-                        0.0,
-                    )
-                )
+                ranking.append(score_at_five((p.document_id for p in hits), expected))
             caplog.clear()
             result = await api.post(
                 "/chat/completions", json={"question": case.question, **filters}
@@ -129,7 +133,7 @@ async def test_rag_quality(
             timings.append(event["generation_ms"])
             checks = evaluate(case, ids, hits, answer)
             if expected:
-                checks["retrieval"] = found == expected
+                checks["retrieval"] = ranking[-1].recall == 1
             history = (await api.get("/chat/history?limit=1")).raise_for_status().json()
             checks["history"] = history[0]["response"] == result.json()
             for key, passed in checks.items():
@@ -140,9 +144,54 @@ async def test_rag_quality(
             with capsys.disabled():
                 print(f"{case.name:12} {timings[-1]:5} ms  {', '.join(errors) or 'OK'}")
     with capsys.disabled():
-        print(
-            f"Recall@5={mean(recalls):.1%}  Precision@5={mean(precisions):.1%}  MRR@5={mean(reciprocal_ranks):.3f}"
-        )
+        print(report(ranking))
         print(f"retrieval_ms={mean(retrieval_ms):.0f}  generation_ms={mean(timings):.0f} (mean)")
         print("  ".join(f"{key}={sum(v)}/{len(v)}" for key, v in scores.items()))
     assert not failures, failures
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    os.getenv("RUN_VECTOR_TESTS") != "1" or os.getenv("RUN_RERANK_TESTS") != "1",
+    reason="Requires vectors and advanced profiles",
+)
+async def test_advanced_retrieval_quality(capsys: pytest.CaptureFixture[str]) -> None:
+    """Compare four strategies over exactly the same versions. No LLM calls."""
+    config = Settings()
+    async with quality_api(config) as (api, cleanup):
+        ids = {name: await upload(api, cleanup, name, data) for name, data in corpus().items()}
+        for doc in ids.values():
+            await wait_indexed(api, doc)
+        failures = []
+        for mode, rerank, score_type in [
+            ("semantic", False, "cosine"),
+            ("keyword", False, "keyword"),
+            ("hybrid", False, "rrf"),
+            ("hybrid", True, "rerank"),
+        ]:
+            scores = []
+            elapsed = []
+            for question, relevant in QUERIES.items():
+                started = perf_counter()
+                response = await api.post(
+                    "/search", json={"query": question, "mode": mode, "rerank": rerank, "top_k": 5}
+                )
+                elapsed.append((perf_counter() - started) * 1000)
+                hits = [Passage.model_validate(p) for p in response.raise_for_status().json()]
+                assert len(hits) <= 5
+                assert all(
+                    p.score_type == score_type and ids[p.filename] == p.document_id for p in hits
+                )
+                score = score_at_five(((p.filename, p.page_number) for p in hits), relevant)
+                scores.append(score)
+                if (
+                    mode != "semantic"
+                    and question in {"Приказ АЛТ-741", "OPS-402"}
+                    and not score.recall
+                ):
+                    failures.append((mode, rerank, question))
+            with capsys.disabled():
+                print(f"\n{mode} rerank={rerank}  {report(scores)}  search_ms={mean(elapsed):.1f}")
+            if not any(score.recall for score in scores):
+                failures.append((mode, rerank, "no relevant sources"))
+        assert not failures, failures

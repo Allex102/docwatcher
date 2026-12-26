@@ -13,6 +13,8 @@ from docwatcher.indexing.embeddings import TEI, Embeddings
 from docwatcher.indexing.qdrant import Qdrant, match
 from docwatcher.schemas import Filters, Hit
 
+from .timing import measure
+
 hits = TypeAdapter(list[Hit])
 
 
@@ -30,6 +32,7 @@ class Retriever:
         *,
         tenant: UUID,
         settings: Settings,
+        timings: dict[str, float] | None = None,
     ) -> list[Hit]:
         if not settings.s3 or self.provider.version != settings.model_version:
             raise SearchUnavailable
@@ -51,9 +54,13 @@ class Retriever:
         if page_range:
             conditions.append({"key": "page_number", "range": page_range})
         try:
-            await self.provider.verify()
-            (vector,) = await self.embed.encode([query], query=True)
-            return await self._candidates(runs, vector, conditions, threshold, filters.top_k * 3)
+            with measure(timings, "embedding_ms"):
+                await self.provider.verify()
+                (vector,) = await self.embed.encode([query], query=True)
+            with measure(timings, "vector_search_ms"):
+                return await self._candidates(
+                    runs, vector, conditions, threshold, filters.top_k * 3
+                )
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
             raise SearchUnavailable from exc
 
