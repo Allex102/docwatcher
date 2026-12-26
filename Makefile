@@ -86,7 +86,7 @@ test-agent:
 	docker compose exec -T -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 \
 		-e RUN_LLM_TESTS=1 -e RUN_RERANK_TESTS=1 -e RUN_AGENT_TESTS=1 \
 		$(if $(QUALITY_MIN_SCORE),-e RAG_MIN_SCORE="$(QUALITY_MIN_SCORE)") \
-		backend pytest -p no:cacheprovider -q tests/test_agent.py tests/integration/test_advanced_rag.py \
+		backend pytest -p no:cacheprovider -q tests/test_agent.py tests/test_advanced_rag.py tests/integration/test_advanced_rag.py \
 			'tests/integration/test_rag_quality.py::test_rag_quality[advanced]' \
 			'tests/integration/test_rag_quality.py::test_rag_quality[agentic]'
 

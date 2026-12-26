@@ -183,6 +183,7 @@ class RAGService:
                     "insufficient_context": generated.answer.insufficient_context,
                     "reason": generated.answer.reason,
                     "has_conflict": generated.answer.has_conflict,
+                    "conflict_review": generated.review_status,
                 }
             )
         )

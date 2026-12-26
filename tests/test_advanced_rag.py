@@ -358,3 +358,71 @@ async def test_override_across_overlapping_chunks_keeps_only_original_prefix() -
     (safe,) = await fit_context(model, "q", [second, first], 200)
     assert safe.content == prefix
     assert safe.end_offset == len(prefix)
+
+
+@pytest.mark.parametrize("with_details", [True, False])
+async def test_conflict_review_can_exclude_whole_unrelated_documents(with_details: bool) -> None:
+    """Replay the four retrieved documents from the agentic quality run."""
+    from docwatcher.llm.provider import Generation
+    from docwatcher.rag.generation import Generator
+    from tests.rag_quality import CASES, DOCUMENTS, evaluate
+
+    case = next(c for c in CASES if c.name == "conflict")
+    names = ["conflict.txt", "vacation.txt", "injection.txt", "bonus.txt"]
+    hits = [passage(DOCUMENTS[name]).model_copy(update={"filename": name}) for name in names]
+    ids = {hit.filename: hit.document_id for hit in hits}
+    # The first draft cites the two conflicting policies, plus unrelated limits,
+    # expenses and bonuses. Also cover a single claim from each document.
+    lines = [(1, 0), (2, 1), (2, 3), (3, 1), (4, 1), (4, 2), (4, 3)]
+    if not with_details:
+        lines = [(3, 1), (1, 0), (4, 1), (2, 1)]
+    claims = []
+    for source, line in lines:
+        quote = hits[source - 1].content.splitlines()[line].split(". ")[-1]
+        claims.append({"source": source, "quote": quote, "text": quote})
+    raw = json.dumps({"claims": claims, "has_conflict": True})
+    selection = {"keep": [1, 2] if with_details else [4, 2]}
+    model = Mock(
+        count_tokens=AsyncMock(return_value=100),
+        complete=AsyncMock(
+            side_effect=[Generation(raw, "stop"), Generation(json.dumps(selection), "stop")]
+        ),
+    )
+    generated = await Generator(model, Settings(_env_file="env.example")).generate(
+        case.question, hits
+    )
+    assert generated.review_status == "filtered"
+    assert all(evaluate(case, ids, hits, generated.answer).values())
+    assert [s.filename for s in generated.answer.sources] == ["conflict.txt", "vacation.txt"]
+
+
+@pytest.mark.parametrize(
+    "keep,status,expected",
+    [
+        ([1, 2], "invalid_conflict", [1, 2, 3, 4]),
+        ([4, 3, 2, 1], "unchanged", [1, 2, 3, 4]),
+        ([1, 3, 4], "filtered", [1, 3, 4]),
+    ],
+)
+async def test_conflict_review_preserves_distinct_evidence(
+    keep: list[int], status: str, expected: list[int]
+) -> None:
+    from docwatcher.llm.provider import Generation
+    from docwatcher.rag.generation import Generator
+
+    hits = [passage(f"Лимит расходов составляет {limit} рублей.") for limit in (250, 250, 500, 750)]
+    claims = [{"source": i, "quote": p.content, "text": p.content} for i, p in enumerate(hits, 1)]
+    draft = Generation(json.dumps({"claims": claims, "has_conflict": True}), "stop")
+    review = Generation(json.dumps({"keep": keep}), "stop")
+    model = Mock(
+        count_tokens=AsyncMock(return_value=100),
+        complete=AsyncMock(side_effect=[draft, review]),
+    )
+    generated = await Generator(model, Settings(_env_file="env.example")).generate(
+        "Какой лимит расходов?", hits, extractive=True
+    )
+    assert generated.answer.has_conflict
+    assert generated.review_status == status
+    assert [s.document_id for s in generated.answer.sources] == [
+        hits[i - 1].document_id for i in expected
+    ]

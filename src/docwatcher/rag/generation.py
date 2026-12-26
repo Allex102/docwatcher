@@ -22,30 +22,31 @@ class Generator:
 
     async def _review_conflict(
         self, question: str, context: list[Passage], raw: str, answer: Answer, extractive: bool
-    ) -> Answer:
+    ) -> tuple[Answer, str]:
         """Only remove redundant claims. Never let a second pass rewrite evidence."""
         prompt = selection_messages(question, answer.sources)
         if await self.model.count_tokens(prompt) > self.budget:
-            return answer
+            return answer, "context_limit"
         review = await self.model.complete(prompt, EvidenceSelection.model_json_schema())
         if review.finish_reason != "stop":
-            return answer
+            return answer, "incomplete"
         try:
             indices = EvidenceSelection.model_validate_json(review.content).keep
         except ValueError:
-            return answer
+            return answer, "invalid_selection"
         keep = set(indices)
         if len(keep) != len(indices) or min(keep) < 1 or max(keep) > len(answer.sources):
-            return answer
-        # Never drop the last citation from any represented document.
-        if {answer.sources[i - 1].document_id for i in keep} != {
-            s.document_id for s in answer.sources
-        }:
-            return answer
+            return answer, "invalid_selection"
+        if len(keep) == len(answer.sources):
+            return answer, "unchanged"
+        # A whole document can be off topic. Revalidate the subset, including
+        # the requirement for distinct quotes from at least two documents.
         completion = Completion.model_validate_json(raw)
         completion.claims = [c for i, c in enumerate(completion.claims, 1) if i in keep]
         checked = validate_answer(completion.model_dump_json(), context, extractive=extractive)
-        return checked if checked.has_conflict else answer
+        if not checked.has_conflict:
+            return answer, "invalid_conflict"
+        return checked, "filtered"
 
     async def generate(
         self,
@@ -58,6 +59,7 @@ class Generator:
     ) -> GeneratedAnswer:
         if not passages:
             return GeneratedAnswer(abstain("no_results"), [])
+        review_status = None
         try:
             async with asyncio.timeout(self.timeout), self.slot:
                 with measure(timings, "context_build_ms"):
@@ -76,13 +78,11 @@ class Generator:
                     answer = abstain("invalid_response")
                 else:
                     answer = validate_answer(output.content, context, extractive=extractive)
-                if answer.has_conflict and len(answer.sources) > len(
-                    {s.document_id for s in answer.sources}
-                ):
+                if answer.has_conflict and len(answer.sources) > 2:
                     with measure(timings, "conflict_review_ms"):
-                        answer = await self._review_conflict(
+                        answer, review_status = await self._review_conflict(
                             question, context, output.content, answer, extractive
                         )
         except TimeoutError as exc:
             raise LLMUnavailable from exc
-        return GeneratedAnswer(answer, context, output)
+        return GeneratedAnswer(answer, context, output, review_status)

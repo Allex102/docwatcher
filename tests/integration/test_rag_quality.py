@@ -182,6 +182,8 @@ async def test_rag_quality(
                     print(
                         f"  search={[p.filename for p in hits]}  context_chunks={event['context_chunks']}"
                     )
+                    if event["conflict_review"]:
+                        print(f"  conflict_review={event['conflict_review']}")
                     print(f"  answer={answer.answer!r}")
                     for index, source in enumerate(answer.sources, 1):
                         print(f"  [{index}] {source.filename}: {source.quote!r}")

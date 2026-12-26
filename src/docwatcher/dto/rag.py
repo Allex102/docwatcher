@@ -21,3 +21,4 @@ class GeneratedAnswer:
     answer: Answer
     context: list[Passage]
     generation: Generation | None = None
+    review_status: str | None = None
