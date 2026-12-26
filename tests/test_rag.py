@@ -417,3 +417,35 @@ def test_quality_checks_detect_wrong_units_and_swapped_citations() -> None:
     assert not evaluate(case, ids, hits, answer)["citations"]
     answer.answer = text.replace("календарных", "рабочих")
     assert not evaluate(case, ids, hits, answer)["facts"]
+
+
+@pytest.mark.parametrize("name", ["multi", "conflict"])
+def test_quality_requires_only_requested_facts_in_either_order(name: str) -> None:
+    from tests.rag_quality import CASES, DOCUMENTS, evaluate
+
+    case = next(c for c in CASES if c.name == name)
+    hits = [
+        passage(DOCUMENTS[key]).model_copy(update={"filename": key})
+        for key in reversed(case.expected)
+    ]
+    ids = {p.filename: p.document_id for p in hits}
+    claims = []
+    for index, hit in enumerate(hits, 1):
+        quote = next(
+            line for line in hit.content.splitlines() if case.expected[hit.filename] in line
+        )
+        claims.append({"source": index, "quote": quote, "text": quote})
+
+    def checks() -> dict[str, bool]:
+        raw = json.dumps({"claims": claims, "has_conflict": case.conflict})
+        answer = validate_answer(raw, hits)
+        assert not answer.insufficient_context
+        return evaluate(case, ids, hits, answer)
+
+    assert all(checks().values())
+    # A true and correctly cited limit is still irrelevant to total annual leave.
+    extra = DOCUMENTS["vacation.txt"].splitlines()[-1]
+    assert hits[-1].filename == "vacation.txt"
+    claims.append({"source": len(hits), "quote": extra, "text": extra})
+    failed = {key for key, passed in checks().items() if not passed}
+    assert failed == {"facts", "citations"}

@@ -143,6 +143,15 @@ async def test_rag_quality(
                 failures.append((case.name, errors, answer.reason, answer.answer))
             with capsys.disabled():
                 print(f"{case.name:12} {timings[-1]:5} ms  {', '.join(errors) or 'OK'}")
+                if errors:
+                    # Only the synthetic corpus is used here. Production logs omit answer text.
+                    print(f"  expected={case.expected}  reason={answer.reason}")
+                    print(
+                        f"  search={[p.filename for p in hits]}  context_chunks={event['context_chunks']}"
+                    )
+                    print(f"  answer={answer.answer!r}")
+                    for index, source in enumerate(answer.sources, 1):
+                        print(f"  [{index}] {source.filename}: {source.quote!r}")
     with capsys.disabled():
         print(report(ranking))
         print(f"retrieval_ms={mean(retrieval_ms):.0f}  generation_ms={mean(timings):.0f} (mean)")
