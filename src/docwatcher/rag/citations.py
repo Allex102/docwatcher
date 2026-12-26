@@ -104,6 +104,9 @@ def validate_answer(raw: str, context: list[Passage], *, extractive: bool = Fals
         return abstain("insufficient_evidence")
     sources = []
     lines = []
+    comparison = (
+        len({p.document_id for p in context}) == 1 and len({p.version for p in context}) > 1
+    )
     for number, claim in enumerate(completion.claims, 1):
         if claim.source > len(context):
             return abstain("invalid_citation")
@@ -120,6 +123,8 @@ def validate_answer(raw: str, context: list[Passage], *, extractive: bool = Fals
         if extractive and re.search(r"\[\d+\]", claim.quote):
             return abstain("invalid_citation")
         text = claim.quote if extractive else _restore_duration_units(claim.text, claim.quote)
+        if comparison and not extractive:
+            text = f"Версия {source.version} — {text}"
         lines.append(f"{text} [{number}]")
     if completion.has_conflict:
         documents = {source.document_id for source in sources}

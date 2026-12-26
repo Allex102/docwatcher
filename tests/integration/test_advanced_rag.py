@@ -29,6 +29,7 @@ from docwatcher.models import (
 )
 from docwatcher.rag.generation import Generator
 from docwatcher.schemas import Hit, Payload
+from tests.rag_samples import tool_call
 
 pytestmark = [
     pytest.mark.postgres,
@@ -304,3 +305,158 @@ async def test_advanced_hybrid_propagates_unavailable(corpus: Corpus) -> None:
     response = await api.post("search", json={"query": "отпуск", "mode": "hybrid"})
     assert response.status_code == 503
     assert response.json()["code"] == "search_unavailable"
+
+
+@pytest.mark.parametrize("lookup", ["get_document_metadata", "get_document_versions"])
+async def test_agent_catalog_and_fallback(corpus: Corpus, lookup: str) -> None:
+    corpus.model.plan = AsyncMock(
+        side_effect=[tool_call("list_documents"), tool_call(lookup, document=1)]
+    )
+    response = await corpus.api.post(
+        "chat/completions",
+        json={"agentic": True, "question": "отпуск", "mode": "keyword", "page_to": 2},
+    )
+    assert response.status_code == 200, response.text
+    messages = corpus.model.plan.await_args.args[0]
+    listing = json.loads(messages[-1]["content"])
+    assert listing == [{"document": 1, "filename": "policy.pdf", "version": 1}]
+    assert response.json()["sources"][0]["filename"] == "policy.pdf"
+    history = (await corpus.api.get("chat/history")).json()
+    assert history[0]["response"] == response.json()
+
+
+async def test_agent_narrowing_and_neighbor(corpus: Corpus) -> None:
+    text = "Заявление подаётся заранее."
+    async with corpus.factory.begin() as s:
+        first = await s.get(DocumentChunk, corpus.hits[0].id)
+        version = await s.get(DocumentVersion, corpus.hits[0].payload.version_id)
+        assert first and version
+        version.chunk_count = 2
+        s.add(
+            DocumentChunk(
+                id=uuid4(),
+                tenant_id=first.tenant_id,
+                document_id=first.document_id,
+                version=first.version,
+                chunk_index=1,
+                page_number=2,
+                start_offset=first.end_offset + 1,
+                end_offset=first.end_offset + 1 + len(text),
+                content=text,
+                content_hash="neighbor",
+                attributes={"format": "pdf"},
+            )
+        )
+    corpus.model.plan = AsyncMock(
+        side_effect=[
+            tool_call("list_documents"),
+            tool_call("search_documents", query="отпуск", document=1),
+            tool_call("get_related_chunks", chunk=1),
+        ]
+    )
+    corpus.model.complete.return_value = Generation(
+        json.dumps({"claims": [{"source": 2, "text": text, "quote": text}], "has_conflict": False}),
+        "stop",
+    )
+    response = await corpus.api.post(
+        "chat/completions",
+        json={
+            "agentic": True,
+            "question": "Заявление на отпуск",
+            "mode": "keyword",
+            "filename": "policy.pdf",
+        },
+    )
+    assert response.status_code == 200, response.text
+    (citation,) = response.json()["sources"]
+    assert citation["score_type"] == "adjacent" and citation["quote"] == text
+    assert citation["version"] == 1 and citation["chunk_index"] == 1
+
+
+async def test_agent_version_pair_requires_both_sources(corpus: Corpus) -> None:
+    api = corpus.api
+    async with corpus.factory.begin() as session:
+        old = await session.get(DocumentVersion, corpus.hits[0].payload.version_id)
+        job = await session.get(
+            VectorJob,
+            (
+                corpus.hits[0].payload.version_id,
+                Settings(_env_file="env.example").qdrant_collection,
+            ),
+        )
+        assert old and job
+        doc = old.document_id
+        text = "Отпуск на 45 календарных дней."
+        new = DocumentVersion(
+            id=uuid4(),
+            tenant_id=old.tenant_id,
+            document_id=doc,
+            version=2,
+            filename=old.filename,
+            object_key=str(uuid4()),
+            size_bytes=128,
+            content_hash="v2",
+            status=VersionStatus.INDEXED,
+            chunk_count=1,
+        )
+        session.add(new)
+        await session.flush()
+        session.add(
+            DocumentChunk(
+                id=uuid4(),
+                tenant_id=old.tenant_id,
+                document_id=doc,
+                version=2,
+                chunk_index=0,
+                page_number=2,
+                start_offset=0,
+                end_offset=len(text),
+                content=text,
+                content_hash="v2",
+                attributes={"format": "pdf"},
+            )
+        )
+        session.add(
+            VectorJob(
+                version_id=new.id,
+                document_id=doc,
+                tenant_id=old.tenant_id,
+                bucket=job.bucket,
+                collection=job.collection,
+                model=job.model,
+                run_id=uuid4(),
+                available_at=None,
+                cleanup=False,
+                attempt=0,
+            )
+        )
+    filters = {"mode": "keyword", "document_id": str(doc)}
+    hits = (await api.post("search", json={**filters, "query": "отпуск"})).json()
+    assert [row["version"] for row in hits] == [2]
+    corpus.model.plan = AsyncMock()
+    args = {**filters, "question": "Сравни отпуск", "agentic": True, "compare_versions": [1, 2]}
+    response = await api.post("chat/completions", json=args)
+    assert response.status_code == 200, response.text
+    assert response.json()["reason"] == "insufficient_evidence"
+    prompt = json.loads(corpus.model.complete.await_args.args[0][1]["content"])
+    assert [p["version"] for p in prompt["passages"]] == [1, 2]
+    completion = json.loads(corpus.model.complete.return_value.content)
+    completion["claims"].append({"source": 2, "quote": text, "text": text})
+    corpus.model.complete.return_value = Generation(json.dumps(completion), "stop")
+    response = await api.post("chat/completions", json=args)
+    assert [s["version"] for s in response.json()["sources"]] == [1, 2]
+    assert response.json()["answer"].startswith("Версия 1 — ")
+    assert "Версия 2 — Отпуск на 45 календарных дней." in response.json()["answer"]
+    assert response.json() in [item["response"] for item in (await api.get("chat/history")).json()]
+    missing = await api.post("chat/completions", json={**args, "compare_versions": [2, 3]})
+    assert missing.json()["reason"] == "no_results"
+    assert corpus.model.complete.await_count == 2
+    corpus.model.plan.assert_not_awaited()
+
+
+async def test_agent_forbidden_tool_never_generates_or_saves(corpus: Corpus) -> None:
+    corpus.model.plan = AsyncMock(return_value=tool_call("delete_document"))
+    r = await corpus.api.post("chat/completions", json={"question": "q", "agentic": True})
+    assert r.status_code == 503
+    corpus.model.complete.assert_not_awaited()
+    assert (await corpus.api.get("chat/history")).json() == []

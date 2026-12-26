@@ -308,7 +308,7 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
     ):
         answer = await service.answer(request)
     assert not answer.insufficient_context
-    repo.eligible_runs.assert_awaited_once_with(request)
+    repo.eligible_runs.assert_awaited_once_with(request, None)
     repo.hydrate.assert_awaited_once_with(request, hits)
     repo.save_turn.assert_awaited_once_with(request, [first], answer)
     event = json.loads(caplog.records[-1].getMessage())

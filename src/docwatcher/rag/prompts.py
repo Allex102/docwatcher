@@ -57,11 +57,24 @@ def selection_messages(question: str, sources: list[Citation]) -> Messages:
 
 def messages(question: str, passages: list[Passage]) -> Messages:
     documents = {doc: i for i, doc in enumerate(dict.fromkeys(p.document_id for p in passages), 1)}
+    comparison = len({(p.document_id, p.version) for p in passages}) > len(documents)
     data: dict[str, object] = {
         "question": question,
         "passages": [
-            {"source": i, "document": documents[p.document_id], "content": p.content}
+            {
+                "source": i,
+                "document": documents[p.document_id],
+                "content": p.content,
+                **({"version": p.version} if comparison else {}),
+            }
             for i, p in enumerate(passages, 1)
         ],
     }
+    if comparison:
+        return _messages(
+            Prompt.SYSTEM + "\nСравни редакции по полю version. Приведи факт с цитатой "
+            "для каждой редакции по порядку. Не добавляй номер версии в text. "
+            "Изменение между редакциями не является противоречием.",
+            data,
+        )
     return _messages(Prompt.SYSTEM, data)

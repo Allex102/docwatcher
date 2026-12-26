@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
-ScoreType = Literal["cosine", "keyword", "rrf", "rerank"]
+ScoreType = Literal["cosine", "keyword", "rrf", "rerank", "adjacent"]
 
 
 class Source(BaseModel):

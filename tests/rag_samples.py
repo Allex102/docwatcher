@@ -1,8 +1,10 @@
 """Synthetic chunks and candidates for RAG tests."""
 
+import json
 from uuid import uuid4
 
 from docwatcher.dto import Result
+from docwatcher.llm.planner import Function, ToolCall
 from docwatcher.schemas import Hit, Passage, Payload
 
 
@@ -31,4 +33,12 @@ def result(content: str) -> Result:
             payload=Payload(run_id=uuid4(), version_id=uuid4(), content_hash="hash"),
         ),
         item,
+    )
+
+
+def tool_call(name: str, **args: object) -> ToolCall:
+    return ToolCall(
+        id=uuid4().hex,
+        type="function",
+        function=Function(name=name, arguments=json.dumps(args, ensure_ascii=False)),
     )

@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import delete
 
 from docwatcher.config import Settings
+from docwatcher.dto import Result
 from docwatcher.main import create_app
 from docwatcher.models import Membership, Tenant, User
 from docwatcher.schemas import Answer, Passage
@@ -79,19 +80,41 @@ async def quality_api(config: Settings) -> AsyncIterator[tuple[httpx.AsyncClient
 @pytest.mark.postgres
 @pytest.mark.skipif(os.getenv("RUN_LLM_TESTS") != "1", reason="Requires the complete RAG stack")
 @pytest.mark.parametrize(
-    "advanced",
-    [False, True] if os.getenv("RUN_RERANK_TESTS") == "1" else [False],
-    ids=lambda enabled: "advanced" if enabled else "semantic",
+    "profile",
+    ["semantic"]
+    + (["advanced"] if os.getenv("RUN_RERANK_TESTS") == "1" else [])
+    + (["agentic"] if os.getenv("RUN_AGENT_TESTS") == "1" else []),
 )
 async def test_rag_quality(
-    advanced: bool, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+    profile: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     config = Settings()
+    advanced = profile != "semantic"
+    agentic = profile == "agentic"
+    hits: list[Passage] = []
+    tool_calls: list[int] = []
+    fallbacks = 0
+    if agentic:
+        # Measure what the graph really retrieved, including follow-up searches.
+        from docwatcher.agents.tools import DocumentTools
+
+        original = DocumentTools.evidence
+
+        async def capture(tools: DocumentTools) -> list[Result]:
+            results = await original(tools)
+            hits[:] = [r.passage for r in results]
+            return results
+
+        monkeypatch.setattr(DocumentTools, "evidence", capture)
+
     mode = "hybrid" if advanced else "semantic"
     filters = {"top_k": 5, "mode": mode, "rerank": advanced}
     with capsys.disabled():
         print(
-            f"\n{mode} rerank={advanced} {config.llm_model}  context={config.llm_context_size}  min_score={config.rag_min_score}"
+            f"\n{mode} rerank={advanced} agentic={agentic} {config.llm_model}  context={config.llm_context_size}  min_score={config.rag_min_score}"
         )
     ids: dict[str, UUID] = {}
     ranking: list[Scores] = []
@@ -116,19 +139,27 @@ async def test_rag_quality(
                 if name not in ids:
                     ids[name] = await upload(api, cleanup, name, DOCUMENTS[name].encode())
                     await wait_indexed(api, ids[name])
-            result = await api.post("/search", json={"query": case.question, **filters})
-            hits = [Passage.model_validate(p) for p in result.raise_for_status().json()]
-            assert all(p.score_type == ("rerank" if advanced else "cosine") for p in hits)
+            hits.clear()
+            if not agentic:
+                result = await api.post("/search", json={"query": case.question, **filters})
+                hits.extend(Passage.model_validate(p) for p in result.raise_for_status().json())
+                assert all(p.score_type == ("rerank" if advanced else "cosine") for p in hits)
             expected = {ids[name] for name in case.expected}
-            if expected:
-                ranking.append(score_at_five((p.document_id for p in hits), expected))
             caplog.clear()
             result = await api.post(
-                "/chat/completions", json={"question": case.question, **filters}
+                "/chat/completions", json={"question": case.question, "agentic": agentic, **filters}
             )
             answer = Answer.model_validate(result.raise_for_status().json())
             (event,) = (json.loads(r.getMessage()) for r in caplog.records if r.name == logger.name)
             assert event["has_conflict"] == answer.has_conflict
+            assert event["agentic"] == agentic
+            if agentic:
+                assert 1 <= event["tool_calls"] <= 3
+                assert all(p.score_type in {"rerank", "adjacent"} for p in hits)
+                tool_calls.append(event["tool_calls"])
+                fallbacks += int(event.get("fallback_search", 0))
+            if expected:
+                ranking.append(score_at_five((p.document_id for p in hits), expected))
             retrieval_ms.append(event["retrieval_ms"])
             timings.append(event["generation_ms"])
             checks = evaluate(case, ids, hits, answer)
@@ -143,6 +174,8 @@ async def test_rag_quality(
                 failures.append((case.name, errors, answer.reason, answer.answer))
             with capsys.disabled():
                 print(f"{case.name:12} {timings[-1]:5} ms  {', '.join(errors) or 'OK'}")
+                if agentic:
+                    print(f"  tools={event['tools']}  agent_ms={event['agent_ms']:.0f}")
                 if errors:
                     # Only the synthetic corpus is used here. Production logs omit answer text.
                     print(f"  expected={case.expected}  reason={answer.reason}")
@@ -156,7 +189,11 @@ async def test_rag_quality(
         print(report(ranking))
         print(f"retrieval_ms={mean(retrieval_ms):.0f}  generation_ms={mean(timings):.0f} (mean)")
         print("  ".join(f"{key}={sum(v)}/{len(v)}" for key, v in scores.items()))
+        if agentic:
+            print(f"tool_calls={mean(tool_calls):.2f} (mean)  fallback={fallbacks}/{len(CASES)}")
     assert not failures, failures
+    if agentic:
+        assert fallbacks < len(CASES), "No model-driven search on the entire benchmark"
 
 
 @pytest.mark.postgres

@@ -26,11 +26,20 @@ class RAGRepository:
         self.tenant = tenant
         self.owner = owner
 
-    def _eligible(self, filters: Filters) -> Select[tuple[UUID, UUID, str]]:
+    def _eligible(
+        self, filters: Filters, *, catalog: bool = False
+    ) -> Select[tuple[UUID, UUID, str]]:
         settings = self.settings
         if not settings.s3:
             raise SearchUnavailable
         newer = aliased(DocumentVersion)
+        scope = (
+            ~select(newer.id)
+            .where(newer.document_id == Document.id, newer.version > DocumentVersion.version)
+            .exists()
+        )
+        if isinstance(filters, Question) and filters.compare_versions and filters.document_id:
+            scope = DocumentVersion.version.in_(filters.compare_versions)
         return (
             select(VectorJob.run_id, DocumentVersion.id, DocumentVersion.filename)
             .select_from(Document)
@@ -44,9 +53,7 @@ class RAGRepository:
                 DocumentVersion.tenant_id == self.tenant,
                 DocumentVersion.status == VersionStatus.INDEXED,
                 DocumentVersion.filename == filters.filename if filters.filename else true(),
-                ~select(newer.id)
-                .where(newer.document_id == Document.id, newer.version > DocumentVersion.version)
-                .exists(),
+                true() if catalog else scope,
                 VectorJob.tenant_id == self.tenant,
                 VectorJob.document_id == Document.id,
                 VectorJob.bucket == settings.s3.bucket,
@@ -57,13 +64,17 @@ class RAGRepository:
             )
         )
 
-    async def eligible_runs(self, filters: Filters) -> list[UUID]:
+    async def eligible_runs(self, filters: Filters, version: int | None = None) -> list[UUID]:
         stmt = self._eligible(filters).with_only_columns(VectorJob.run_id)
+        if version is not None:
+            stmt = stmt.where(DocumentVersion.version == version)
         return list(await self.session.scalars(stmt))
 
-    def _chunks(self, filters: Filters) -> Select[tuple[UUID, UUID, str, DocumentChunk]]:
+    def _chunks(
+        self, filters: Filters, *, catalog: bool = False
+    ) -> Select[tuple[UUID, UUID, str, DocumentChunk]]:
         stmt = (
-            self._eligible(filters)
+            self._eligible(filters, catalog=catalog)
             .add_columns(DocumentChunk)
             .join(
                 DocumentChunk,
@@ -82,7 +93,53 @@ class RAGRepository:
             stmt = stmt.where(DocumentChunk.page_number <= filters.page_to)
         return stmt
 
-    async def keyword_search(self, queries: list[str], filters: Filters, limit: int) -> list[Hit]:
+    async def catalog(
+        self, filters: Filters, document: UUID | None = None, *, versions: bool = False
+    ) -> list[tuple[UUID, str, int, int, int]]:
+        """Only metadata from authorized, indexed versions with matching chunks."""
+        stmt = (
+            self._chunks(filters, catalog=versions and document is not None)
+            .with_only_columns(
+                Document.id,
+                DocumentVersion.filename,
+                DocumentVersion.version,
+                DocumentVersion.size_bytes,
+                DocumentVersion.chunk_count,
+            )
+            .where(Document.id == document if document is not None else true())
+            .distinct()
+            .order_by(DocumentVersion.version.desc(), DocumentVersion.filename, Document.id)
+            .limit(10)
+        )
+        return list((await self.session.execute(stmt)).tuples())
+
+    async def related(self, filters: Filters, anchor: Result) -> list[Result]:
+        p = anchor.passage
+        stmt = (
+            self._chunks(filters)
+            .with_only_columns(DocumentChunk.id, DocumentChunk.content_hash)
+            .where(
+                VectorJob.run_id == anchor.hit.payload.run_id,
+                DocumentChunk.document_id == p.document_id,
+                DocumentChunk.page_number == p.page_number,
+                DocumentChunk.chunk_index.in_([p.chunk_index - 1, p.chunk_index + 1]),
+            )
+            .order_by(DocumentChunk.chunk_index)
+        )
+        hits = [
+            Hit(
+                id=chunk,
+                score=0,
+                score_type="adjacent",
+                payload=anchor.hit.payload.model_copy(update={"content_hash": digest}),
+            )
+            for chunk, digest in await self.session.execute(stmt)
+        ]
+        return await self.hydrate(filters, hits)
+
+    async def keyword_search(
+        self, queries: list[str], filters: Filters, limit: int, version: int | None = None
+    ) -> list[Hit]:
         # plainto_tsquery treats the bound user text as data, never as tsquery syntax.
         config = text("'russian'::regconfig")
         terms: ColumnElement[str] = func.plainto_tsquery(config, queries[0])
@@ -99,6 +156,7 @@ class RAGRepository:
                 rank,
             )
             .where(CHUNK_TSVECTOR.bool_op("@@")(terms))
+            .where(DocumentVersion.version == version if version is not None else true())
             .order_by(rank.desc(), DocumentChunk.id)
             .limit(limit)
         )

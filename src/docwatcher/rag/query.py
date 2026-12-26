@@ -45,3 +45,9 @@ def keyword_queries(query: str) -> list[str]:
     else:
         clauses = _NEXT_QUESTION.split(query, maxsplit=2)
     return list(dict.fromkeys(rewrite_keywords(part) for part in clauses))
+
+
+def comparison_query(question: str) -> str:
+    """Do not require the instruction itself to appear in both editions."""
+    terms = re.sub(r"^(?:сравни(?:те)?|compare)\b[\s,:]+", "", question, flags=re.IGNORECASE)
+    return terms or question

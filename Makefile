@@ -1,4 +1,4 @@
-.PHONY: all build-all test-all build up stop down logs migrate makemigration test test-integration test-ingestion vectors rag test-vectors test-rag test-rag-quality advanced test-advanced test-reranker test-retrieval-quality lint format shell db hooks-install hooks
+.PHONY: all build-all test-all build up stop down logs migrate makemigration test test-integration test-ingestion vectors rag test-vectors test-rag test-rag-quality advanced test-advanced test-agent test-reranker test-retrieval-quality lint format shell db hooks-install hooks
 
 export LOCAL_UID ?= $(shell id -u)
 export LOCAL_GID ?= $(shell id -g)
@@ -49,7 +49,7 @@ test-all:
 	docker compose exec -T backend alembic check
 	docker compose exec -T -e API_PORT=8000 -e APP_ENV=testing \
 		-e RUN_POSTGRES_TESTS=1 -e RUN_STORAGE_TESTS=1 -e RUN_KAFKA_TESTS=1 \
-		-e RUN_VECTOR_TESTS=1 -e RUN_LLM_TESTS=1 -e RUN_RERANK_TESTS=1 \
+		-e RUN_VECTOR_TESTS=1 -e RUN_LLM_TESTS=1 -e RUN_RERANK_TESTS=1 -e RUN_AGENT_TESTS=1 \
 		backend pytest -p no:cacheprovider -ra
 
 all: build-all
@@ -80,6 +80,15 @@ test-retrieval-quality:
 	docker compose exec -T -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_RERANK_TESTS=1 \
 		$(if $(QUALITY_MIN_SCORE),-e RAG_MIN_SCORE="$(QUALITY_MIN_SCORE)") \
 		backend pytest -p no:cacheprovider -q tests/integration/test_rag_quality.py::test_advanced_retrieval_quality
+
+test-agent:
+	docker compose exec -T backend alembic current --check-heads
+	docker compose exec -T -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 \
+		-e RUN_LLM_TESTS=1 -e RUN_RERANK_TESTS=1 -e RUN_AGENT_TESTS=1 \
+		$(if $(QUALITY_MIN_SCORE),-e RAG_MIN_SCORE="$(QUALITY_MIN_SCORE)") \
+		backend pytest -p no:cacheprovider -q tests/test_agent.py tests/integration/test_advanced_rag.py \
+			'tests/integration/test_rag_quality.py::test_rag_quality[advanced]' \
+			'tests/integration/test_rag_quality.py::test_rag_quality[agentic]'
 
 test-advanced:
 	docker compose exec -T backend alembic current --check-heads

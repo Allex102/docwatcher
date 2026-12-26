@@ -10,6 +10,7 @@ from docwatcher.dto import Result
 from docwatcher.exceptions import SearchUnavailable
 from docwatcher.schemas import Answer, Filters, HistoryItem, Hit, Passage, Question, Search
 
+from .citations import abstain
 from .fusion import reciprocal_rank_fusion
 from .generation import Generator
 from .query import keyword_queries, preprocess
@@ -44,8 +45,8 @@ class RAGService:
                 self.docs.owner,
             )
 
-    async def _retrieve(
-        self, query: str, filters: Filters, timings: dict[str, float]
+    async def retrieve(
+        self, query: str, filters: Filters, timings: dict[str, float], *, version: int | None = None
     ) -> list[Result]:
         with measure(timings, "query_rewriting_ms"):
             query = preprocess(query)
@@ -55,13 +56,13 @@ class RAGService:
         async def lexical() -> list[Hit]:
             with measure(timings, "keyword_search_ms"):
                 async with self.transaction() as repo:
-                    return await repo.keyword_search(terms, filters, limit)
+                    return await repo.keyword_search(terms, filters, limit, version)
 
         if filters.mode == "keyword":
             candidates = await lexical()
         else:
             async with self.transaction() as repo:
-                runs = await repo.eligible_runs(filters)
+                runs = await repo.eligible_runs(filters, version)
             if not runs:
                 return []
             # No open SQL transaction during embedding or Qdrant requests.
@@ -106,7 +107,7 @@ class RAGService:
     async def search(self, request: Search) -> list[Passage]:
         timings: dict[str, float] = {}
         with measure(timings, "retrieval_ms"):
-            results = await self._retrieve(request.query, request, timings)
+            results = await self.retrieve(request.query, request, timings)
         logger.info(
             json.dumps(
                 {
@@ -123,7 +124,14 @@ class RAGService:
     async def answer(self, request: Question) -> Answer:
         started = perf_counter()
         timings: dict[str, float] = {}
-        results = await self._retrieve(request.question, request, timings)
+        calls: list[str] = []
+        if request.agentic:
+            from docwatcher.agents.graph import retrieve as agent_retrieve
+
+            with measure(timings, "agent_ms"):
+                results = await agent_retrieve(self, request, timings, calls)
+        else:
+            results = await self.retrieve(request.question, request, timings)
         adjacent = None
         if any(r.chunk_count > 1 for r in results):
             async with self.transaction() as repo:
@@ -136,6 +144,12 @@ class RAGService:
             adjacent=adjacent,
             timings=timings,
         )
+        if (
+            request.compare_versions
+            and not generated.answer.insufficient_context
+            and {s.version for s in generated.answer.sources} != set(request.compare_versions)
+        ):
+            generated.answer = abstain("insufficient_evidence")
         finished = perf_counter()
         # Compare the original chunks, even when only a slice fit the prompt.
         included = {p.chunk_id for p in generated.context}
@@ -154,6 +168,9 @@ class RAGService:
                     "mode": request.mode,
                     "rerank": request.rerank,
                     "extractive": request.extractive,
+                    "agentic": request.agentic,
+                    "tools": calls,
+                    "tool_calls": len(calls),
                     "retrieval_ms": round((retrieved - started) * 1000),
                     "generation_ms": round((finished - retrieved) * 1000),
                     "total_ms": round((perf_counter() - started) * 1000),
