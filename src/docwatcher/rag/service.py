@@ -6,20 +6,31 @@ from time import perf_counter
 
 from docwatcher.documents.service import DocumentService
 from docwatcher.dto import Result
-from docwatcher.schemas import Answer, Filters, HistoryItem, Passage, Question, Search
+from docwatcher.exceptions import SearchUnavailable
+from docwatcher.schemas import Answer, Filters, HistoryItem, Hit, Passage, Question, Search
 
+from .fusion import reciprocal_rank_fusion
 from .generation import Generator
+from .query import keyword_queries, preprocess
 from .repository import RAGRepository
+from .reranking import MAX_CANDIDATES, Reranker
 from .retrieval import Retriever
 
 logger = logging.getLogger("docwatcher.requests.rag")
 
 
 class RAGService:
-    def __init__(self, docs: DocumentService, retriever: Retriever, generator: Generator):
+    def __init__(
+        self,
+        docs: DocumentService,
+        retriever: Retriever,
+        generator: Generator,
+        reranker: Reranker | None = None,
+    ):
         self.docs = docs
         self.retriever = retriever
         self.generator = generator
+        self.reranker = reranker
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[RAGRepository]:
@@ -32,16 +43,38 @@ class RAGService:
             )
 
     async def _retrieve(self, query: str, filters: Filters) -> list[Result]:
+        query = preprocess(query)
+        limit = filters.top_k * 3
+        candidates: list[Hit] = []
+        if filters.mode != "keyword":
+            async with self.transaction() as repo:
+                runs = await repo.eligible_runs(filters)
+            if not runs:
+                return []
+            candidates = await self.retriever.search(
+                query, filters, runs, tenant=self.docs.tenant, settings=self.docs.settings
+            )
+
         async with self.transaction() as repo:
-            runs = await repo.eligible_runs(filters)
-        if not runs:
-            return []
-        # Release the database connection during TEI and Qdrant requests.
-        candidates = await self.retriever.search(
-            query, filters, runs, tenant=self.docs.tenant, settings=self.docs.settings
-        )
+            if filters.mode != "semantic":
+                lexical = await repo.keyword_search(keyword_queries(query), filters, limit)
+                candidates = (
+                    reciprocal_rank_fusion(candidates, lexical)
+                    if filters.mode == "hybrid"
+                    else lexical
+                )
+            results = await repo.hydrate(filters, candidates)
+
+        if not filters.rerank or not results:
+            return results[: filters.top_k]
+        if self.reranker is None:
+            raise SearchUnavailable
+        # Cross-encoder sees only authorized text. Release the connection during inference
+        # and recheck permissions and generations before returning any text.
+        ranked = await self.reranker.rank(query, results[: min(limit, MAX_CANDIDATES)])
         async with self.transaction() as repo:
-            return await repo.hydrate(filters, candidates)
+            current = await repo.hydrate(filters, ranked)
+        return current[: filters.top_k]
 
     async def search(self, request: Search) -> list[Passage]:
         results = await self._retrieve(request.query, request)
@@ -51,7 +84,9 @@ class RAGService:
         started = perf_counter()
         results = await self._retrieve(request.question, request)
         retrieved = perf_counter()
-        generated = await self.generator.generate(request.question, [r.passage for r in results])
+        generated = await self.generator.generate(
+            request.question, [r.passage for r in results], extractive=request.extractive
+        )
         finished = perf_counter()
         # Compare the original chunks, even when only a slice fit the prompt.
         included = {p.chunk_id for p in generated.context}
@@ -66,6 +101,9 @@ class RAGService:
             json.dumps(
                 {
                     "event": "rag_completed",
+                    "mode": request.mode,
+                    "rerank": request.rerank,
+                    "extractive": request.extractive,
                     "retrieval_ms": round((retrieved - started) * 1000),
                     "generation_ms": round((finished - retrieved) * 1000),
                     "total_ms": round((perf_counter() - started) * 1000),

@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from sqlalchemy import Select, and_, select, true
+from sqlalchemy import ColumnElement, Select, and_, func, select, text, true
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -9,7 +9,8 @@ from docwatcher.documents.enums import VersionStatus
 from docwatcher.dto import Result
 from docwatcher.exceptions import ContextChanged, SearchUnavailable
 from docwatcher.models import ChatTurn, Document, DocumentChunk, DocumentVersion, VectorJob
-from docwatcher.schemas import Answer, Filters, HistoryItem, Hit, Passage, Question
+from docwatcher.models.ingestion import CHUNK_TSVECTOR
+from docwatcher.schemas import Answer, Filters, HistoryItem, Hit, Passage, Payload, Question
 
 
 class RAGRepository:
@@ -42,6 +43,7 @@ class RAGRepository:
                 Document.id == filters.document_id if filters.document_id else true(),
                 DocumentVersion.tenant_id == self.tenant,
                 DocumentVersion.status == VersionStatus.INDEXED,
+                DocumentVersion.filename == filters.filename if filters.filename else true(),
                 ~select(newer.id)
                 .where(newer.document_id == Document.id, newer.version > DocumentVersion.version)
                 .exists(),
@@ -59,13 +61,7 @@ class RAGRepository:
         stmt = self._eligible(filters).with_only_columns(VectorJob.run_id)
         return list(await self.session.scalars(stmt))
 
-    async def hydrate(
-        self,
-        filters: Filters,
-        candidates: list[Hit],
-    ) -> list[Result]:
-        if not candidates:
-            return []
+    def _chunks(self, filters: Filters) -> Select[tuple[UUID, UUID, str, DocumentChunk]]:
         stmt = (
             self._eligible(filters)
             .add_columns(DocumentChunk)
@@ -77,8 +73,49 @@ class RAGRepository:
                     DocumentChunk.version == DocumentVersion.version,
                 ),
             )
-            .where(DocumentChunk.id.in_([h.id for h in candidates]))
         )
+        if filters.format:
+            stmt = stmt.where(DocumentChunk.attributes["format"].as_string() == filters.format)
+        if filters.page_from:
+            stmt = stmt.where(DocumentChunk.page_number >= filters.page_from)
+        if filters.page_to:
+            stmt = stmt.where(DocumentChunk.page_number <= filters.page_to)
+        return stmt
+
+    async def keyword_search(self, queries: list[str], filters: Filters, limit: int) -> list[Hit]:
+        # plainto_tsquery treats the bound user text as data, never as tsquery syntax.
+        config = text("'russian'::regconfig")
+        terms: ColumnElement[str] = func.plainto_tsquery(config, queries[0])
+        for query in queries[1:]:
+            terms = terms.op("||")(func.plainto_tsquery(config, query))
+        rank = func.ts_rank_cd(CHUNK_TSVECTOR, terms)
+        stmt = (
+            self._chunks(filters)
+            .with_only_columns(
+                VectorJob.run_id,
+                DocumentVersion.id,
+                DocumentChunk.id,
+                DocumentChunk.content_hash,
+                rank,
+            )
+            .where(CHUNK_TSVECTOR.bool_op("@@")(terms))
+            .order_by(rank.desc(), DocumentChunk.id)
+            .limit(limit)
+        )
+        return [
+            Hit(
+                id=chunk,
+                score=score,
+                score_type="keyword",
+                payload=Payload(run_id=run, version_id=version, content_hash=digest),
+            )
+            for run, version, chunk, digest, score in await self.session.execute(stmt)
+        ]
+
+    async def hydrate(self, filters: Filters, candidates: list[Hit]) -> list[Result]:
+        if not candidates:
+            return []
+        stmt = self._chunks(filters).where(DocumentChunk.id.in_([h.id for h in candidates]))
         rows = await self.session.execute(stmt)
         by_id = {chunk.id: (run, version, name, chunk) for run, version, name, chunk in rows}
         results = []
@@ -90,7 +127,6 @@ class RAGRepository:
                 hit.payload.run_id != run
                 or hit.payload.version_id != version
                 or hit.payload.content_hash != chunk.content_hash
-                or (filters.format and chunk.attributes.get("format") != filters.format)
             ):
                 continue
             del by_id[hit.id]
@@ -109,12 +145,11 @@ class RAGRepository:
                         end_offset=chunk.end_offset,
                         content=chunk.content,
                         score=hit.score,
+                        score_type=hit.score_type,
                         download_url=url,
                     ),
                 )
             )
-            if len(results) == filters.top_k:
-                break
         return results
 
     async def save_turn(self, request: Question, results: list[Result], answer: Answer) -> None:

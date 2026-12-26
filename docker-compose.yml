@@ -109,6 +109,29 @@ services:
       start_period: 5m
       retries: 12
 
+  reranker:
+    profiles: [advanced]
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+    command:
+      - --model-id
+      - ${RERANKER_MODEL:-cross-encoder/mmarco-mMiniLMv2-L12-H384-v1}
+      - --revision
+      - ${RERANKER_REVISION:-main}
+      - --max-batch-tokens
+      - "8192"
+      - --max-client-batch-size
+      - "32"
+      - --max-concurrent-requests
+      - "32"
+    volumes:
+      - reranker_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:80/health"]
+      interval: 5s
+      timeout: 4s
+      start_period: 5m
+      retries: 12
+
   llama:
     profiles: [rag]
     image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-vulkan}
@@ -162,6 +185,8 @@ services:
       LLM_TIMEOUT: ${LLM_TIMEOUT:-120}
       LLM_CONTEXT_SIZE: ${LLM_CONTEXT_SIZE:-4096}
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-512}
+      RERANKER_URL: http://reranker:80
+      RERANKER_TIMEOUT: ${RERANKER_TIMEOUT:-30}
       RAG_MIN_SCORE: ${RAG_MIN_SCORE:-0.8}
       QDRANT_TIMEOUT: ${QDRANT_TIMEOUT:-30}
       EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-120}
@@ -242,6 +267,7 @@ services:
 
 volumes:
   embedding_data:
+  reranker_data:
   qdrant_data:
   kafka_data:
   seaweedfs_data:

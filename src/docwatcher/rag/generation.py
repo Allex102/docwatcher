@@ -18,7 +18,9 @@ class Generator:
         self.timeout = settings.llm_timeout
         self.slot = asyncio.Semaphore(1)
 
-    async def generate(self, question: str, passages: list[Passage]) -> GeneratedAnswer:
+    async def generate(
+        self, question: str, passages: list[Passage], *, extractive: bool = False
+    ) -> GeneratedAnswer:
         if not passages:
             return GeneratedAnswer(abstain("no_results"), [])
         try:
@@ -36,5 +38,5 @@ class Generator:
         elif output.finish_reason != "stop":
             answer = abstain("invalid_response")
         else:
-            answer = validate_answer(output.content, context)
+            answer = validate_answer(output.content, context, extractive=extractive)
         return GeneratedAnswer(answer, context, output)

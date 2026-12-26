@@ -17,6 +17,7 @@ from docwatcher.indexing.qdrant import Qdrant
 from docwatcher.llm.llama_cpp import LlamaCpp
 from docwatcher.middleware.request_logging import configure_logging
 from docwatcher.rag.generation import Generator
+from docwatcher.rag.reranking import TEIReranker
 from docwatcher.rag.retrieval import Retriever
 
 
@@ -54,6 +55,10 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
                 config.qdrant_collection,
             )
             app.state.retriever = Retriever(provider, store, config.cache_limit)
+            app.state.reranker = TEIReranker(
+                await client(str(config.reranker_url), config.reranker_timeout),
+                config.reranker_timeout,
+            )
             app.state.generator = Generator(
                 LlamaCpp(await client(str(config.llm_url), config.llm_timeout), config), config
             )
@@ -66,6 +71,7 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
             finally:
                 del (
                     app.state.generator,
+                    app.state.reranker,
                     app.state.retriever,
                     app.state.storage,
                     app.state.session_factory,

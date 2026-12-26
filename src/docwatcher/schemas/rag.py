@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints
 
-from .base_rag import Filters, Source
+from .base_rag import Filters, ScoreType, Source
 
 QueryText = Annotated[
     str,
@@ -23,7 +23,7 @@ RefusalReason = Literal[
 
 
 class Passage(Source):
-    """Фрагмент документа, найденный при семантическом поиске."""
+    """Фрагмент документа с итоговой оценкой поиска."""
 
     content: str = Field(
         description="Текст найденного фрагмента",
@@ -68,11 +68,12 @@ class Payload(BaseModel):
 class Hit(BaseModel):
     id: UUID
     score: FiniteFloat
+    score_type: ScoreType = "cosine"
     payload: Payload
 
 
 class Search(Filters):
-    """Запрос на семантический поиск по документам."""
+    """Запрос на поиск по документам."""
 
     query: QueryText = Field(
         description="Текст поискового запроса",
@@ -82,6 +83,9 @@ class Search(Filters):
 class Question(Filters):
     """Запрос на генерацию ответа по документам."""
 
+    extractive: bool = Field(
+        default=False, strict=True, description="Вернуть только дословные цитаты"
+    )
     question: QueryText = Field(
         description="Вопрос пользователя",
     )

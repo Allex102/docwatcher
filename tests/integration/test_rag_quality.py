@@ -39,19 +39,29 @@ async def upload(api: httpx.AsyncClient, cleanup: AsyncExitStack, name: str) -> 
 
 @pytest.mark.postgres
 @pytest.mark.skipif(os.getenv("RUN_LLM_TESTS") != "1", reason="Requires the complete RAG stack")
+@pytest.mark.parametrize(
+    "advanced",
+    [False, True] if os.getenv("RUN_RERANK_TESTS") == "1" else [False],
+    ids=lambda enabled: "advanced" if enabled else "semantic",
+)
 async def test_rag_quality(
-    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+    advanced: bool, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = Settings()
+    mode = "hybrid" if advanced else "semantic"
+    filters = {"top_k": 5, "mode": mode, "rerank": advanced}
     with capsys.disabled():
         print(
-            f"\n{config.llm_model}  context={config.llm_context_size}  min_score={config.rag_min_score}"
+            f"\n{mode} rerank={advanced} {config.llm_model}  context={config.llm_context_size}  min_score={config.rag_min_score}"
         )
     assert config.app_env == "testing"
     app = create_app(config)
     tenant, user = uuid4(), uuid4()
     ids: dict[str, UUID] = {}
     recalls: list[float] = []
+    precisions: list[float] = []
+    reciprocal_ranks: list[float] = []
+    retrieval_ms: list[int] = []
     timings: list[int] = []
     failures = []
     scores: dict[str, list[bool]] = {}
@@ -90,19 +100,32 @@ async def test_rag_quality(
             for name in case.expected:
                 if name not in ids:
                     ids[name] = await upload(api, cleanup, name)
-            result = await api.post("/search", json={"query": case.question, "top_k": 5})
+            result = await api.post("/search", json={"query": case.question, **filters})
             hits = [Passage.model_validate(p) for p in result.raise_for_status().json()]
+            assert all(p.score_type == ("rerank" if advanced else "cosine") for p in hits)
             expected = {ids[name] for name in case.expected}
             found = expected.intersection(p.document_id for p in hits)
             if expected:
                 recalls.append(len(found) / len(expected))
+                precisions.append(len(found) / 5)
+                reciprocal_ranks.append(
+                    next(
+                        (
+                            1 / rank
+                            for rank, hit in enumerate(hits, 1)
+                            if hit.document_id in expected
+                        ),
+                        0.0,
+                    )
+                )
             caplog.clear()
             result = await api.post(
-                "/chat/completions", json={"question": case.question, "top_k": 5}
+                "/chat/completions", json={"question": case.question, **filters}
             )
             answer = Answer.model_validate(result.raise_for_status().json())
             (event,) = (json.loads(r.getMessage()) for r in caplog.records if r.name == logger.name)
             assert event["has_conflict"] == answer.has_conflict
+            retrieval_ms.append(event["retrieval_ms"])
             timings.append(event["generation_ms"])
             checks = evaluate(case, ids, hits, answer)
             if expected:
@@ -117,6 +140,9 @@ async def test_rag_quality(
             with capsys.disabled():
                 print(f"{case.name:12} {timings[-1]:5} ms  {', '.join(errors) or 'OK'}")
     with capsys.disabled():
-        print(f"Recall@5={mean(recalls):.1%}  generation_ms={mean(timings):.0f} (mean)")
+        print(
+            f"Recall@5={mean(recalls):.1%}  Precision@5={mean(precisions):.1%}  MRR@5={mean(reciprocal_ranks):.3f}"
+        )
+        print(f"retrieval_ms={mean(retrieval_ms):.0f}  generation_ms={mean(timings):.0f} (mean)")
         print("  ".join(f"{key}={sum(v)}/{len(v)}" for key, v in scores.items()))
     assert not failures, failures

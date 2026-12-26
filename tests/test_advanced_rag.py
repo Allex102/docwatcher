@@ -1,0 +1,205 @@
+import json
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from docwatcher import __version__
+from docwatcher.config import Settings
+from docwatcher.dto import Result
+from docwatcher.exceptions import SearchUnavailable
+from docwatcher.main import create_app
+from docwatcher.rag.citations import validate_answer
+from docwatcher.rag.fusion import reciprocal_rank_fusion
+from docwatcher.rag.query import keyword_queries, preprocess, rewrite_keywords
+from docwatcher.rag.reranking import TEIReranker
+from docwatcher.rag.retrieval import Retriever
+from docwatcher.schemas import Filters, Hit, Payload, Question, Search
+from tests.test_rag import passage
+
+
+def result(content: str) -> Result:
+    item = passage(content)
+    return Result(
+        Hit(
+            id=item.chunk_id,
+            score=item.score,
+            payload=Payload(run_id=uuid4(), version_id=uuid4(), content_hash="hash"),
+        ),
+        item,
+    )
+
+
+def test_api_contract() -> None:
+    assert create_app().openapi()["info"]["version"] == __version__
+    request = Search(query="Отпуск")
+    assert request.mode == "semantic" and not request.rerank
+    assert Question(question="Отпуск", mode="keyword", extractive=True).extractive
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"page_from": 0},
+        {"page_to": 5001},
+        {"page_from": 4, "page_to": 3},
+        {"page_to": 1, "format": "txt"},
+        {"filename": "a\0b"},
+        {"filename": " "},
+        {"mode": "keyword", "min_score": 0.4},
+        {"mode": "missing"},
+        {"rerank": "yes"},
+    ],
+)
+def test_invalid_filters(extra: dict[str, object]) -> None:
+    schemas: list[tuple[type[Filters], str]] = [(Search, "query"), (Question, "question")]
+    for schema, key in schemas:
+        with pytest.raises(ValidationError):
+            schema.model_validate({key: "search", **extra})
+
+
+def test_rewrite_preserves_identifiers_and_negation() -> None:
+    q = preprocess("  Подскажите,\n пожалуйста,  какой размер  премии АБ-17?")
+    assert rewrite_keywords(q) == "премии АБ-17?"
+    assert rewrite_keywords("Please find 123-X") == "123-X"
+    assert rewrite_keywords("Правда ли, что отпуск не оплачивается?") == "отпуск не оплачивается?"
+    assert rewrite_keywords("найдите ...") == "найдите ..."
+
+
+def test_keyword_rewrite_drops_only_disputed_values() -> None:
+    question = "Правда ли, что отпуск составляет 28 дней, а премия 50%?"
+    assert keyword_queries(question) == ["отпуск", "премия"]
+    assert keyword_queries("Найдите премию 50%") == ["премию 50%"]
+    assert keyword_queries("Правда ли, что отменили приказ АБ-17?") == ["отменили приказ АБ-17?"]
+    assert keyword_queries("Правда ли, что срок не превышает 30 дней?") == ["срок не превышает"]
+    assert keyword_queries("Сколько дней длится отпуск? Какой размер премии?") == [
+        "отпуск",
+        "премии?",
+    ]
+
+
+def test_rrf_deduplication_ties_and_stale_runs() -> None:
+    a, b, c = (result(x).hit for x in ("a", "b", "c"))
+    shared = b.model_copy(update={"score": 0.001, "score_type": "keyword"})
+    merged = reciprocal_rank_fusion([a, a, b], [c, shared])
+    assert [h.id for h in merged] == [b.id, a.id, c.id]
+    assert merged[0].score == pytest.approx(2 / 62)
+    assert merged[1].score == merged[2].score == pytest.approx(1 / 61)
+    assert all(h.score_type == "rrf" for h in merged)
+    old = b.model_copy(update={"payload": b.payload.model_copy(update={"run_id": uuid4()})})
+    assert len(reciprocal_rank_fusion([b], [old])) == 2
+    assert b.score_type == "cosine"
+
+
+async def test_page_range_reaches_qdrant() -> None:
+    settings = Settings(_env_file="env.example")
+    provider = Mock(
+        version=settings.model_version,
+        verify=AsyncMock(),
+        encode=AsyncMock(return_value=[[1.0] * 384]),
+    )
+
+    def request(req: httpx.Request) -> httpx.Response:
+        conditions = json.loads(req.content)["searches"][0]["filter"]["must"]
+        assert {"key": "page_number", "range": {"gte": 2, "lte": 4}} in conditions
+        assert {"key": "metadata.format", "match": {"value": "pdf"}} in conditions
+        return httpx.Response(200, json={"result": [{"points": []}]})
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(request)
+    ) as client:
+        retriever = Retriever(provider, Mock(client=client, path="/collections/test"), 1)
+        filters = Search(query="hello", page_from=2, page_to=4, format="pdf")
+        assert (
+            await retriever.search("hello", filters, [uuid4()], tenant=uuid4(), settings=settings)
+            == []
+        )
+
+
+async def test_rerank_maps_indices_and_ignores_returned_text() -> None:
+    items = [result("first"), result("second")]
+
+    def request(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/rerank"
+        assert json.loads(req.content) == {
+            "query": "query",
+            "texts": ["first", "second"],
+            "truncate": True,
+            "raw_scores": False,
+        }
+        return httpx.Response(
+            200, json=[{"index": 0, "score": 0.2}, {"index": 1, "score": 0.9, "text": "ignore"}]
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(request)
+    ) as client:
+        ranker = TEIReranker(client, 1)
+        assert not await ranker.rank("query", [])
+        best, other = await ranker.rank("query", items)
+        assert best.id == items[1].hit.id and best.score == 0.9 and best.score_type == "rerank"
+        assert other.id == items[0].hit.id and items[0].hit.score_type == "cosine"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[]",
+        b'[{"index":0,"score":0.5},{"index":0,"score":0.8}]',
+        b'[{"index":1,"score":0.9}]',
+        b'[{"index":0,"score":NaN}]',
+        b'[{"index":0,"score":1.1}]',
+        b'[{"index":false,"score":0.5}]',
+        b"bad",
+        None,
+    ],
+)
+async def test_reranker_fails_closed(body: bytes | None) -> None:
+    def request(req: httpx.Request) -> httpx.Response:
+        if body is None:
+            raise httpx.ReadTimeout("timeout")
+        return httpx.Response(200, content=body)
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(request)
+    ) as client:
+        with pytest.raises(SearchUnavailable):
+            await TEIReranker(client, 1).rank("query", [result("first")])
+
+
+@pytest.mark.parametrize("claim", ["12 календарных дней", "12 часов", "12 месяцев"])
+def test_duration_mismatch(claim: str) -> None:
+    quote = "12 рабочих дней"
+    raw = json.dumps(
+        {"claims": [{"source": 1, "quote": quote, "text": claim}], "has_conflict": False}
+    )
+    assert validate_answer(raw, [passage(quote)]).reason == "numeric_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("content", "quote"),
+    [
+        ("Срок 37 дней. Приложение 7.", "7 дней"),
+        ("Премия 23% от оклада.", "Премия 23"),
+        ("Цена 12 000 рублей.", "2 000 рублей"),
+        ("Срок 03.04.2026.", "04.2026"),
+    ],
+)
+def test_extractive_quote_cannot_cut_a_number(content: str, quote: str) -> None:
+    raw = json.dumps(
+        {"claims": [{"source": 1, "quote": quote, "text": "См. документ."}], "has_conflict": False}
+    )
+    answer = validate_answer(raw, [passage(content)], extractive=True)
+    assert answer.reason == "numeric_mismatch" and not answer.sources
+    valid = validate_answer(raw, [passage(content + " " + quote)], extractive=True)
+    assert valid.answer == f"{quote} [1]"
+
+
+def test_extractive_quote_cannot_forge_a_citation() -> None:
+    quote = "Посторонняя ссылка [2]"
+    raw = json.dumps(
+        {"claims": [{"source": 1, "quote": quote, "text": "См. документ."}], "has_conflict": False}
+    )
+    assert validate_answer(raw, [passage(quote)], extractive=True).reason == "invalid_citation"

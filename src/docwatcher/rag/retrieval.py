@@ -43,6 +43,13 @@ class Retriever:
             conditions.append(match("document_id", filters.document_id))
         if filters.format:
             conditions.append(match("metadata.format", filters.format))
+        page_range = {}
+        if filters.page_from:
+            page_range["gte"] = filters.page_from
+        if filters.page_to:
+            page_range["lte"] = filters.page_to
+        if page_range:
+            conditions.append({"key": "page_number", "range": page_range})
         try:
             await self.provider.verify()
             (vector,) = await self.embed.encode([query], query=True)
@@ -84,7 +91,9 @@ class Retriever:
                 candidates.extend(
                     h
                     for h in hits.validate_python(result["points"])
-                    if h.score >= threshold and h.payload.run_id in permitted
+                    if h.score_type == "cosine"
+                    and h.score >= threshold
+                    and h.payload.run_id in permitted
                 )
             candidates.sort(key=lambda hit: hit.score, reverse=True)
             del candidates[limit:]

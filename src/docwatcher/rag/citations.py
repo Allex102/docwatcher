@@ -15,9 +15,26 @@ _FACT = re.compile(
 )
 
 
+def _normalized(text: str) -> str:
+    return normalize("NFKC", text).casefold().replace("−", "-")
+
+
 def facts(text: str) -> set[str]:
-    value = normalize("NFKC", text).casefold().replace("−", "-")
-    return {"".join(match.split()).replace(",", ".") for match in _FACT.findall(value)}
+    return {"".join(m.split()).replace(",", ".") for m in _FACT.findall(_normalized(text))}
+
+
+def _whole_numbers(quote: str, content: str) -> bool:
+    """The quote must occur without cutting through a number, date or amount."""
+    if not any(c.isdecimal() for c in quote):
+        return True
+    content, quote = _normalized(content), _normalized(quote)
+    inside = {i for match in _FACT.finditer(content) for i in range(match.start() + 1, match.end())}
+    start = content.find(quote)
+    while start >= 0:
+        if start not in inside and start + len(quote) not in inside:
+            return True
+        start = content.find(quote, start + 1)
+    return False
 
 
 def abstain(reason: RefusalReason) -> Answer:
@@ -29,7 +46,23 @@ def abstain(reason: RefusalReason) -> Answer:
     )
 
 
-def validate_answer(raw: str, context: list[Passage]) -> Answer:
+_DURATION = re.compile(
+    r"(?<![\d.,])(\d+)\s+(?:(рабоч\w*|календарн\w*)\s+)?"
+    r"(день|дня|дней|час(?:а|ов)?|недел(?:я|и|ь)|месяц(?:а|ев)?|год|года|лет)\b",
+    re.IGNORECASE,
+)
+
+
+def durations(text: str) -> set[tuple[str, str, str]]:
+    result = set()
+    for number, qualifier, unit in _DURATION.findall(text.casefold()):
+        # A generic duration need not repeat the qualifier. Adding one requires evidence.
+        result.add((number, "", unit))
+        result.add((number, qualifier, unit))
+    return result
+
+
+def validate_answer(raw: str, context: list[Passage], *, extractive: bool = False) -> Answer:
     try:
         completion = Completion.model_validate_json(raw)
     except ValueError:
@@ -44,11 +77,17 @@ def validate_answer(raw: str, context: list[Passage]) -> Answer:
         source = context[claim.source - 1]
         if claim.quote not in source.content:
             return abstain("invalid_citation")
-        # Also compare against the passage to catch quotes cut through a number.
-        if not facts(claim.text) <= facts(claim.quote) & facts(source.content):
+        if not _whole_numbers(claim.quote, source.content) or not facts(claim.text) <= facts(
+            claim.quote
+        ):
+            return abstain("numeric_mismatch")
+        if not durations(claim.text) <= durations(claim.quote) & durations(source.content):
             return abstain("numeric_mismatch")
         sources.append(Citation(**source.model_dump(exclude={"content"}), quote=claim.quote))
-        lines.append(f"{claim.text} [{number}]")
+        if extractive and re.search(r"\[\d+\]", claim.quote):
+            return abstain("invalid_citation")
+        text = claim.quote if extractive else claim.text
+        lines.append(f"{text} [{number}]")
     if completion.has_conflict:
         documents = {source.document_id for source in sources}
         quotes = {" ".join(source.quote.casefold().split()).rstrip(".") for source in sources}

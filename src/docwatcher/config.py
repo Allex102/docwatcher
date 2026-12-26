@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     llm_timeout: PositiveInt = 120
     llm_context_size: int = Field(default=4096, ge=1024, le=131072)
     llm_max_tokens: PositiveInt = 512
+    reranker_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8082")
+    reranker_timeout: int = Field(default=30, ge=1, le=300)
     rag_min_score: float = Field(default=0.8, ge=-1, le=1)
     ingestion_timeout: int = Field(default=120, ge=1, le=1800)
     parser_memory_mb: int = Field(default=512, ge=128, le=8192)

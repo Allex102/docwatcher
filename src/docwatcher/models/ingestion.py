@@ -10,6 +10,7 @@ from sqlalchemy import (
     Index,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -78,3 +79,8 @@ class DocumentChunk(Base):
     content: Mapped[str]
     content_hash: Mapped[str]
     attributes: Mapped[dict[str, int | str]] = mapped_column("metadata", JSON)
+
+
+# Keep the regconfig constant in the query so PostgreSQL can use the expression index.
+CHUNK_TSVECTOR = func.to_tsvector(text("'russian'::regconfig"), DocumentChunk.content)
+Index("ix_document_chunks_fts", CHUNK_TSVECTOR, postgresql_using="gin").ddl_if(dialect="postgresql")

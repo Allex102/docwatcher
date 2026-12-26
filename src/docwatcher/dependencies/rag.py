@@ -15,4 +15,4 @@ async def get_rag_service(
 ) -> RAGService:
     response.headers["Cache-Control"] = "private, no-store"
     state = request.app.state
-    return RAGService(docs, state.retriever, state.generator)
+    return RAGService(docs, state.retriever, state.generator, state.reranker)
