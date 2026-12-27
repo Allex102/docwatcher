@@ -4,7 +4,7 @@ import json
 import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4
 
 import httpx
@@ -16,6 +16,7 @@ from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.dto import Result
 from docwatcher.exceptions import SearchUnavailable
+from docwatcher.llm.planner import Plan
 from docwatcher.llm.provider import Generation
 from docwatcher.main import create_app
 from docwatcher.models import (
@@ -28,8 +29,13 @@ from docwatcher.models import (
     VectorJob,
 )
 from docwatcher.rag.generation import Generator
-from docwatcher.schemas import Hit, Payload
+from docwatcher.schemas import Hit, Payload, Usage
 from tests.rag_samples import tool_call
+
+
+def planned(name: str, **args: object) -> Plan:
+    return Plan(tool_call(name, **args), Usage(prompt_tokens=5, completion_tokens=2))
+
 
 pytestmark = [
     pytest.mark.postgres,
@@ -310,7 +316,7 @@ async def test_advanced_hybrid_propagates_unavailable(corpus: Corpus) -> None:
 @pytest.mark.parametrize("lookup", ["get_document_metadata", "get_document_versions"])
 async def test_agent_catalog_and_fallback(corpus: Corpus, lookup: str) -> None:
     corpus.model.plan = AsyncMock(
-        side_effect=[tool_call("list_documents"), tool_call(lookup, document=1)]
+        side_effect=[planned("list_documents"), planned(lookup, document=1)]
     )
     response = await corpus.api.post(
         "chat/completions",
@@ -349,9 +355,9 @@ async def test_agent_narrowing_and_neighbor(corpus: Corpus) -> None:
         )
     corpus.model.plan = AsyncMock(
         side_effect=[
-            tool_call("list_documents"),
-            tool_call("search_documents", query="отпуск", document=1),
-            tool_call("get_related_chunks", chunk=1),
+            planned("list_documents"),
+            planned("search_documents", query="отпуск", document=1),
+            planned("get_related_chunks", chunk=1),
         ]
     )
     corpus.model.complete.return_value = Generation(
@@ -455,8 +461,88 @@ async def test_agent_version_pair_requires_both_sources(corpus: Corpus) -> None:
 
 
 async def test_agent_forbidden_tool_never_generates_or_saves(corpus: Corpus) -> None:
-    corpus.model.plan = AsyncMock(return_value=tool_call("delete_document"))
+    corpus.model.plan = AsyncMock(return_value=planned("delete_document"))
     r = await corpus.api.post("chat/completions", json={"question": "q", "agentic": True})
     assert r.status_code == 503
     corpus.model.complete.assert_not_awaited()
     assert (await corpus.api.get("chat/history")).json() == []
+
+
+async def test_agent_fallback_respects_tenant_even_for_same_owner(corpus: Corpus) -> None:
+    tenant = uuid4()
+    owner = UUID(corpus.api.headers["X-User-ID"])
+    async with corpus.factory.begin() as session:
+        first = await session.get(DocumentChunk, corpus.hits[0].id)
+        assert first
+        doc = str(first.document_id)
+        session.add(Tenant(id=tenant, name="Empty tenant"))
+        await session.flush()
+        session.add(Membership(tenant_id=tenant, user_id=owner, role="owner"))
+
+    corpus.model.plan = AsyncMock(
+        side_effect=[planned("list_documents"), planned("list_documents")]
+    )
+    headers = {"X-Tenant-ID": str(tenant)}
+    args = {"agentic": True, "question": "отпуск", "mode": "keyword", "document_id": doc}
+    with patch("docwatcher.rag.service.logger.info") as log:
+        response = await corpus.api.post("chat/completions", headers=headers, json=args)
+    assert response.raise_for_status().json()["reason"] == "no_results"
+    assert json.loads(corpus.model.plan.await_args.args[0][-1]["content"]) == []
+    event = json.loads(log.call_args.args[0])
+    assert event["agent_stop_reason"] == "duplicate" and event["fallback_search"]
+    assert event["tools"] == ["list_documents", "search_documents"]
+    assert event["useful_tool_calls"] == 0
+    pair = await corpus.api.post(
+        "chat/completions", headers=headers, json={**args, "compare_versions": [1, 2]}
+    )
+    assert pair.raise_for_status().json()["reason"] == "no_results"
+    assert (await corpus.api.get("chat/history")).json() == []
+    corpus.model.complete.assert_not_awaited()
+
+
+async def test_agent_multihop_follows_reference_and_logs_only_counts(corpus: Corpus) -> None:
+    project = "Проект «Орион» работает по приказу № 84721."
+    policy = "Приказ № 84721. Срок хранения отчётов составляет 63 дня."
+    async with corpus.factory.begin() as session:
+        for hit, text in zip(corpus.hits[:2], (project, policy), strict=True):
+            chunk = await session.get(DocumentChunk, hit.id)
+            assert chunk
+            chunk.content = text
+            chunk.end_offset = len(text)
+
+    corpus.model.plan = AsyncMock(
+        side_effect=[
+            planned("search_documents", query="Орион"),
+            planned("search_documents", query="84721"),
+            Plan(None, Usage(prompt_tokens=7, completion_tokens=1)),
+        ]
+    )
+    claims = [
+        {"source": i, "text": text, "quote": text} for i, text in enumerate((project, policy), 1)
+    ]
+    corpus.model.complete.return_value = Generation(
+        json.dumps({"claims": claims, "has_conflict": False}), "stop", 100, 30
+    )
+    with patch("docwatcher.rag.service.logger.info") as log:
+        response = await corpus.api.post(
+            "chat/completions",
+            json={
+                "question": "Номер приказа проекта Орион и срок хранения?",
+                "agentic": True,
+                "mode": "keyword",
+                "top_k": 2,
+            },
+        )
+    body = response.raise_for_status().json()
+    assert [s["quote"] for s in body["sources"]] == [project, policy]
+    intermediate = corpus.model.plan.await_args_list[1].args[0][-1]["content"]
+    assert "84721" in intermediate and "63 дня" not in intermediate
+    raw = log.call_args.args[0]
+    assert all(value not in raw for value in ("Орион", "84721", "policy.pdf", "63 дня"))
+    event = json.loads(raw)
+    assert event["tools"] == ["search_documents", "search_documents"]
+    assert event["useful_tool_calls"] == 2 and not event["fallback_search"]
+    assert event["agent_stop_reason"] == "model_stop"
+    assert (event["planner_prompt_tokens"], event["planner_completion_tokens"]) == (17, 5)
+    assert (event["generation_prompt_tokens"], event["generation_completion_tokens"]) == (100, 30)
+    assert (await corpus.api.get("chat/history")).json()[0]["response"] == body

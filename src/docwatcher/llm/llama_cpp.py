@@ -8,7 +8,7 @@ from docwatcher.config import Settings
 from docwatcher.exceptions import LLMUnavailable
 from docwatcher.schemas import Timings, Usage
 
-from .planner import ToolCall, ToolMessages, ToolSchemas
+from .planner import Plan, ToolCall, ToolMessages, ToolSchemas
 from .provider import Generation, Messages
 
 
@@ -50,7 +50,7 @@ class LlamaCpp:
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise LLMUnavailable from exc
 
-    async def plan(self, messages: ToolMessages, tools: ToolSchemas) -> ToolCall | None:
+    async def plan(self, messages: ToolMessages, tools: ToolSchemas) -> Plan | None:
         """One sequential tool decision. Never return free-form planner text."""
         payload = {
             "model": self.settings.llm_model,
@@ -79,17 +79,19 @@ class LlamaCpp:
             if len(tokens) + 512 > self.settings.llm_context_size:
                 return None
             response = await self.client.post("/v1/chat/completions", json=payload)
-            choice = response.raise_for_status().json()["choices"][0]
+            body = response.raise_for_status().json()
+            choice = body["choices"][0]
+            usage = Usage.model_validate(body.get("usage") or {})
             calls = choice["message"].get("tool_calls")
             if choice["finish_reason"] == "stop" and not calls:
-                return None
+                return Plan(None, usage)
             if (
                 choice["finish_reason"] != "tool_calls"
                 or not isinstance(calls, list)
                 or len(calls) != 1
             ):
                 raise LLMUnavailable
-            return ToolCall.model_validate(calls[0])
+            return Plan(ToolCall.model_validate(calls[0]), usage)
         except (
             httpx.HTTPError,
             ValueError,

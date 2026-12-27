@@ -1,6 +1,5 @@
 """A bounded plan/execute loop. Only the normal RAG generator can answer."""
 
-import asyncio
 import json
 from typing import TYPE_CHECKING, TypedDict
 
@@ -11,12 +10,13 @@ from pydantic import BaseModel, ValidationError
 
 from docwatcher.dto import Result
 from docwatcher.exceptions import LLMUnavailable
-from docwatcher.llm.planner import Function, ToolCall, ToolMessages, ToolPlanner
+from docwatcher.llm.planner import ToolCall, ToolMessages, ToolPlanner
 from docwatcher.rag.prompts import Prompt
 from docwatcher.rag.timing import measure
 from docwatcher.schemas import Question
 
-from .enums import AgentVars
+from .enums import AgentVars, StopReason
+from .metrics import AgentRun
 from .tools import DocumentTools
 
 if TYPE_CHECKING:
@@ -26,7 +26,6 @@ if TYPE_CHECKING:
 class State(TypedDict):
     messages: ToolMessages
     pending: ToolCall | None
-    final: bool
 
 
 def _data(value: object) -> str:
@@ -38,7 +37,7 @@ def _data(value: object) -> str:
 
 
 async def retrieve(
-    service: "RAGService", request: Question, timings: dict[str, float], calls: list[str]
+    service: "RAGService", request: Question, timings: dict[str, float], run: AgentRun
 ) -> list[Result]:
     tools = DocumentTools(service, request, timings)
     registry = tools.registry()
@@ -46,37 +45,30 @@ async def retrieve(
     seen: set[tuple[str, str]] = set()
     ids: set[str] = set()
 
-    async def plan(state: State) -> dict[str, ToolCall | bool | None]:
-        # A version pair already specifies the only permitted operation.
-        if request.compare_versions:
-            return {
-                "pending": ToolCall(
-                    id="compare",
-                    type="function",
-                    function=Function(name="compare_versions", arguments="{}"),
-                )
-            }
-        call = None
-        if tools.batches or len(calls) < AgentVars.MAX_CALLS - 1:
-            model = service.generator.model
-            if not isinstance(model, ToolPlanner):
-                raise LLMUnavailable
-            async with service.generator.slot:
-                with measure(timings, f"plan_{len(calls) + 1}_ms"):
-                    call = await model.plan(state["messages"], schemas)
-        if call is None and not tools.batches:
-            # Never answer from the planner or metadata alone. Reserve the last
-            # step for a scoped search, even if the model stopped immediately.
-            call = ToolCall(
-                id=f"fallback_{len(calls)}",
-                type="function",
-                function=Function(
-                    name="search_documents", arguments=_data({"query": request.question})
-                ),
-            )
-            timings["fallback_search"] = 1
-            return {"pending": call, "final": True}
-        return {"pending": call}
+    async def invoke(name: str, args: dict[str, object]) -> object:
+        if len(run.calls) >= AgentVars.MAX_CALLS:
+            raise LLMUnavailable
+        run.calls.append(name)
+        with measure(timings, f"tool_{len(run.calls)}_ms"):
+            return await registry[name].ainvoke(args)
+
+    async def plan(state: State) -> dict[str, ToolCall | None]:
+        if tools.needs_fallback and len(run.calls) == AgentVars.MAX_CALLS - 1:
+            run.stop_reason = StopReason.RESERVED_SEARCH
+            return {"pending": None}
+        model = service.generator.model
+        if not isinstance(model, ToolPlanner):
+            raise LLMUnavailable
+        async with service.generator.slot:
+            with measure(timings, f"plan_{len(run.calls) + 1}_ms"):
+                decision = await model.plan(state["messages"], schemas)
+        if decision is None:
+            run.stop_reason = StopReason.CONTEXT_LIMIT
+            return {"pending": None}
+        run.planner.add(decision.usage.prompt_tokens, decision.usage.completion_tokens)
+        if decision.call is None:
+            run.stop_reason = StopReason.MODEL_STOP
+        return {"pending": decision.call}
 
     async def execute(state: State) -> State:
         call = state["pending"]
@@ -94,15 +86,15 @@ async def retrieve(
         call.function.arguments = _data(args)
         key = (name, call.function.arguments)
         if key in seen or call.id in ids:
-            return {"pending": None, "messages": state["messages"], "final": True}
+            run.stop_reason = StopReason.DUPLICATE
+            return {"pending": None, "messages": state["messages"]}
         seen.add(key)
         ids.add(call.id)
-        calls.append(name)
-        with measure(timings, f"tool_{len(calls)}_ms"):
-            output = await tool.ainvoke(args)
+        output = await invoke(name, args)
+        if len(run.calls) == AgentVars.MAX_CALLS:
+            run.stop_reason = StopReason.CALL_LIMIT
         return {
-            "pending": call,
-            "final": state["final"],
+            "pending": None,
             "messages": [
                 *state["messages"],
                 {"role": "assistant", "content": "", "tool_calls": [call.model_dump()]},
@@ -110,38 +102,45 @@ async def retrieve(
             ],
         }
 
-    def after_plan(state: State) -> str:
-        return "execute" if state["pending"] else END
-
-    def after_tool(state: State) -> str:
-        if state["final"] or len(calls) >= AgentVars.MAX_CALLS:
+    def route(state: State) -> str:
+        if run.stop_reason is not None:
             return END
-        return "plan"
+        return "execute" if state["pending"] else "plan"
 
-    graph = StateGraph(State)
-    graph.add_node("plan", plan)
-    graph.add_node("execute", execute)
-    graph.add_edge(START, "plan")
-    graph.add_conditional_edges("plan", after_plan)
-    graph.add_conditional_edges("execute", after_tool)
-    initial: State = {
-        "final": bool(request.compare_versions),
-        "pending": None,
-        "messages": [
-            {"role": "system", "content": Prompt.AGENT},
-            {"role": "user", "content": _data({"question": request.question})},
-        ],
-    }
-    try:
-        # No persistence or external traces. Verify membership before sending
-        # even the first question to the planner, without holding SQL open.
-        with tracing_context(enabled=False):
-            async with asyncio.timeout(service.generator.timeout):
-                async with service.transaction():
-                    pass
-                await graph.compile().ainvoke(
-                    initial, config={"recursion_limit": 2 * AgentVars.MAX_CALLS + 2}
-                )
-                return await tools.evidence()
-    except TimeoutError as exc:
-        raise LLMUnavailable from exc
+    # No persistence or external traces. Verify membership before sending
+    # even the first question to the planner, without holding SQL open.
+    with tracing_context(enabled=False):
+        async with service.transaction():
+            pass
+        if request.compare_versions:
+            # Explicit comparison never falls back to latest-version search.
+            await invoke("compare_versions", {})
+            run.stop_reason = StopReason.COMPARE_VERSIONS
+        else:
+            graph = StateGraph(State)
+            graph.add_node("plan", plan)
+            graph.add_node("execute", execute)
+            graph.add_edge(START, "plan")
+            graph.add_conditional_edges("plan", route)
+            graph.add_conditional_edges("execute", route)
+            instructions = str(Prompt.AGENT)
+            if request.mode == "keyword":
+                instructions += "\n" + Prompt.KEYWORD
+            initial: State = {
+                "pending": None,
+                "messages": [
+                    {"role": "system", "content": instructions},
+                    {"role": "user", "content": _data({"question": request.question})},
+                ],
+            }
+            await graph.compile().ainvoke(
+                initial, config={"recursion_limit": 2 * AgentVars.MAX_CALLS + 2}
+            )
+            # A normal stop, a duplicate, or an exhausted prompt can all leave
+            # us with metadata or empty rewrites. Never retry a failed tool.
+            if tools.needs_fallback:
+                run.fallback = True
+                await invoke("search_documents", {"query": request.question})
+        results = await tools.evidence()
+        run.useful_calls = tools.contributing_calls(results)
+        return results

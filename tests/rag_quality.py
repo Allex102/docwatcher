@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from statistics import mean, median, quantiles
 from uuid import UUID
 
 from docwatcher.schemas import Answer, Passage
@@ -135,3 +136,9 @@ def evaluate(
     if case.conflict:
         checks["warning"] = "противоречи" in answer.answer.casefold()
     return checks
+
+
+def latency(samples: list[int]) -> str:
+    """Inclusive interpolation keeps P95 within the observed latency range."""
+    p95 = quantiles(samples, n=20, method="inclusive")[-1] if len(samples) > 1 else samples[0]
+    return f"mean={mean(samples):.0f}  P50={median(samples):.0f}  P95={p95:.0f}"

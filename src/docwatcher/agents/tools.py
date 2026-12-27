@@ -8,7 +8,7 @@ from langchain_core.tools import StructuredTool
 from docwatcher.dto import Result
 from docwatcher.exceptions import ContextChanged, LLMUnavailable
 from docwatcher.rag.context import trim_edges
-from docwatcher.rag.query import comparison_query
+from docwatcher.rag.query import comparison_query, preprocess
 from docwatcher.schemas import Question
 
 from .schemas import DocumentArgs, Empty, RelatedArgs, SearchArgs
@@ -29,6 +29,11 @@ class DocumentTools:
         self.documents: list[UUID] = []
         self.chunks: list[Result] = []
         self.batches: list[list[Result]] = []
+        self.original_searched = False
+
+    @property
+    def needs_fallback(self) -> bool:
+        return not self.batches and not self.original_searched and not self.request.compare_versions
 
     def registry(self) -> dict[str, StructuredTool]:
         definitions: list[tuple[Callable[..., Awaitable[Observation]], type[Empty], str]]
@@ -89,19 +94,23 @@ class DocumentTools:
         return await self._catalog(document, versions=True)
 
     async def _record(self, batch: list[Result]) -> Observation:
-        self.batches.append(batch)
+        # Only usable text can occupy top_k or suppress the fallback. Preserve
+        # original chunks for rehydration and exact boundary checks in generation.
+        usable: list[Result] = []
         observations: Observation = []
-        preview = batch[:5]
         neighbors = {
             (p.document_id, p.version, p.page_number, p.chunk_index): (p.start_offset, p.content)
-            for p in (r.passage for r in preview)
+            for p in (r.passage for r in batch)
         }
-        if any(r.chunk_count > 1 for r in preview):
+        if any(r.chunk_count > 1 for r in batch):
             async with self.service.transaction() as repo:
-                neighbors.update(await repo.context_neighbors(self.request, preview))
-        for result in preview:
+                neighbors.update(await repo.context_neighbors(self.request, batch))
+        for result in batch:
             p = trim_edges(result.passage, neighbors)
-            if p is None:
+            if p is None or not p.content.strip():
+                continue
+            usable.append(result)
+            if len(observations) >= 5:
                 continue
             self.chunks.append(result)
             observations.append(
@@ -113,6 +122,8 @@ class DocumentTools:
                     "text": p.content[:200],
                 }
             )
+        if usable:
+            self.batches.append(usable)
         return observations
 
     async def _search(
@@ -131,6 +142,10 @@ class DocumentTools:
             if scope.document_id is not None and scope.document_id != target:
                 raise LLMUnavailable
             scope = scope.model_copy(update={"document_id": target})
+        if scope.document_id == self.request.document_id and preprocess(query) == preprocess(
+            self.request.question
+        ):
+            self.original_searched = True
         return await self._record(await self._search(query, scope))
 
     async def get_related_chunks(self, chunk: int) -> Observation:
@@ -151,6 +166,19 @@ class DocumentTools:
                 return []
             self.batches.append(batch)
         return []
+
+    def contributing_calls(self, results: list[Result]) -> int:
+        """Credit each selected chunk to the first tool that retrieved it."""
+        if self.request.compare_versions:
+            return int(bool(results))  # two searches, one tool
+        remaining = {r.hit.id for r in results}
+        count = 0
+        for batch in self.batches:
+            before = len(remaining)
+            remaining.difference_update(r.hit.id for r in batch)
+            if len(remaining) < before:
+                count += 1
+        return count
 
     async def evidence(self) -> list[Result]:
         # Interleave searches so that one subquestion cannot fill the whole context.

@@ -8,18 +8,20 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from statistics import mean
 from time import perf_counter
+from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from sqlalchemy import delete
 
+from docwatcher.agents.enums import AgentVars
 from docwatcher.config import Settings
 from docwatcher.dto import Result
 from docwatcher.main import create_app
 from docwatcher.models import Membership, Tenant, User
 from docwatcher.schemas import Answer, Passage
-from tests.rag_quality import CASES, DOCUMENTS, evaluate
+from tests.rag_quality import CASES, DOCUMENTS, evaluate, latency
 from tests.retrieval_quality import QUERIES, Scores, corpus, report, score_at_five
 
 
@@ -77,6 +79,21 @@ async def quality_api(config: Settings) -> AsyncIterator[tuple[httpx.AsyncClient
         yield api, cleanup
 
 
+def capture_rag_events(caplog: pytest.LogCaptureFixture, cleanup: AsyncExitStack) -> None:
+    logger = logging.getLogger("docwatcher.requests.rag")
+    caplog.set_level(logging.INFO, logger=logger.name)
+    logger.addHandler(caplog.handler)
+    cleanup.callback(logger.removeHandler, caplog.handler)
+
+
+def rag_event(caplog: pytest.LogCaptureFixture) -> dict[str, Any]:
+    (event,) = (
+        json.loads(r.getMessage()) for r in caplog.records if r.name == "docwatcher.requests.rag"
+    )
+    assert event["event"] == "rag_completed"
+    return event
+
+
 @pytest.mark.postgres
 @pytest.mark.skipif(os.getenv("RUN_LLM_TESTS") != "1", reason="Requires the complete RAG stack")
 @pytest.mark.parametrize(
@@ -96,6 +113,13 @@ async def test_rag_quality(
     agentic = profile == "agentic"
     hits: list[Passage] = []
     tool_calls: list[int] = []
+    useful_calls: list[int] = []
+    total_ms: list[int] = []
+    tokens: dict[str, list[int | None]] = {
+        f"{stage}_{kind}_tokens": []
+        for stage in ("planner", "generation")
+        for kind in ("prompt", "completion")
+    }
     fallbacks = 0
     if agentic:
         # Measure what the graph really retrieved, including follow-up searches.
@@ -122,11 +146,8 @@ async def test_rag_quality(
     timings: list[int] = []
     failures = []
     scores: dict[str, list[bool]] = {}
-    logger = logging.getLogger("docwatcher.requests.rag")
     async with quality_api(config) as (api, cleanup):
-        caplog.set_level(logging.INFO, logger=logger.name)
-        logger.addHandler(caplog.handler)
-        cleanup.callback(logger.removeHandler, caplog.handler)
+        capture_rag_events(caplog, cleanup)
         for name in ("vacation.txt", "bonus.txt", "security.txt"):
             ids[name] = await upload(api, cleanup, name, DOCUMENTS[name].encode())
 
@@ -140,24 +161,31 @@ async def test_rag_quality(
                     ids[name] = await upload(api, cleanup, name, DOCUMENTS[name].encode())
                     await wait_indexed(api, ids[name])
             hits.clear()
-            if not agentic:
-                result = await api.post("/search", json={"query": case.question, **filters})
-                hits.extend(Passage.model_validate(p) for p in result.raise_for_status().json())
-                assert all(p.score_type == ("rerank" if advanced else "cosine") for p in hits)
             expected = {ids[name] for name in case.expected}
             caplog.clear()
             result = await api.post(
                 "/chat/completions", json={"question": case.question, "agentic": agentic, **filters}
             )
             answer = Answer.model_validate(result.raise_for_status().json())
-            (event,) = (json.loads(r.getMessage()) for r in caplog.records if r.name == logger.name)
+            event = rag_event(caplog)
             assert event["has_conflict"] == answer.has_conflict
             assert event["agentic"] == agentic
+            total_ms.append(event["total_ms"])
+            for field, counts in tokens.items():
+                counts.append(event[field])
             if agentic:
-                assert 1 <= event["tool_calls"] <= 3
+                assert 1 <= event["tool_calls"] <= AgentVars.MAX_CALLS
+                assert 0 <= event["useful_tool_calls"] <= event["tool_calls"]
+                assert event["agent_stop_reason"]
+                useful_calls.append(event["useful_tool_calls"])
                 assert all(p.score_type in {"rerank", "adjacent"} for p in hits)
                 tool_calls.append(event["tool_calls"])
-                fallbacks += int(event.get("fallback_search", 0))
+                fallbacks += int(event["fallback_search"])
+            else:
+                # Avoid warming the embedding cache for only the baseline chat.
+                search = await api.post("/search", json={"query": case.question, **filters})
+                hits.extend(Passage.model_validate(p) for p in search.raise_for_status().json())
+                assert all(p.score_type == ("rerank" if advanced else "cosine") for p in hits)
             if expected:
                 ranking.append(score_at_five((p.document_id for p in hits), expected))
             retrieval_ms.append(event["retrieval_ms"])
@@ -173,9 +201,13 @@ async def test_rag_quality(
             if errors:
                 failures.append((case.name, errors, answer.reason, answer.answer))
             with capsys.disabled():
-                print(f"{case.name:12} {timings[-1]:5} ms  {', '.join(errors) or 'OK'}")
+                print(f"{case.name:12} total={total_ms[-1]:5} ms  {', '.join(errors) or 'OK'}")
                 if agentic:
-                    print(f"  tools={event['tools']}  agent_ms={event['agent_ms']:.0f}")
+                    print(
+                        f"  tools={event['tools']}  useful={event['useful_tool_calls']}  "
+                        f"stop={event['agent_stop_reason']}  fallback={event['fallback_search']}  "
+                        f"agent_ms={event['agent_ms']:.0f}"
+                    )
                 if errors:
                     # Only the synthetic corpus is used here. Production logs omit answer text.
                     print(f"  expected={case.expected}  reason={answer.reason}")
@@ -189,10 +221,18 @@ async def test_rag_quality(
                         print(f"  [{index}] {source.filename}: {source.quote!r}")
     with capsys.disabled():
         print(report(ranking))
-        print(f"retrieval_ms={mean(retrieval_ms):.0f}  generation_ms={mean(timings):.0f} (mean)")
+        print(f"retrieval_ms  {latency(retrieval_ms)}")
+        print(f"generation_ms {latency(timings)}")
+        print(f"total_ms      {latency(total_ms)}")
+        for field, counts in tokens.items():
+            known = [count for count in counts if count is not None]
+            print(f"{field}={sum(known) if len(known) == len(counts) else 'n/a'} (sum)")
         print("  ".join(f"{key}={sum(v)}/{len(v)}" for key, v in scores.items()))
         if agentic:
-            print(f"tool_calls={mean(tool_calls):.2f} (mean)  fallback={fallbacks}/{len(CASES)}")
+            print(
+                f"tool_calls={mean(tool_calls):.2f} (mean)  "
+                f"useful={sum(useful_calls)}/{sum(tool_calls)}  fallback={fallbacks}/{len(CASES)}"
+            )
     assert not failures, failures
     if agentic:
         assert fallbacks < len(CASES), "No model-driven search on the entire benchmark"
@@ -243,3 +283,100 @@ async def test_advanced_retrieval_quality(capsys: pytest.CaptureFixture[str]) ->
             if not any(score.recall for score in scores):
                 failures.append((mode, rerank, "no relevant sources"))
         assert not failures, failures
+
+
+requires_agent = pytest.mark.skipif(
+    any(
+        os.getenv(flag) != "1" for flag in ("RUN_AGENT_TESTS", "RUN_LLM_TESTS", "RUN_RERANK_TESTS")
+    ),
+    reason="Requires the complete local agent stack",
+)
+
+
+@pytest.mark.postgres
+@requires_agent
+async def test_agent_multihop(caplog: pytest.LogCaptureFixture) -> None:
+    """The project name only matches the first document. The second needs its order number."""
+    project = "Проект «Орион» работает по приказу № 84721."
+    policy = "Приказ № 84721. Срок хранения отчётов составляет 63 дня."
+    async with quality_api(Settings()) as (api, cleanup):
+        first = await upload(api, cleanup, "project.txt", project.encode())
+        second = await upload(api, cleanup, "policy.txt", policy.encode())
+        await wait_indexed(api, first)
+        await wait_indexed(api, second)
+        capture_rag_events(caplog, cleanup)
+        response = await api.post(
+            "/chat/completions",
+            json={
+                "question": (
+                    "По какому номеру приказа работает проект «Орион» и сколько дней "
+                    "хранятся отчёты по этому приказу? Сначала найди проект по слову "
+                    "«Орион», затем найди приказ по его номеру отдельным запросом."
+                ),
+                "agentic": True,
+                "mode": "keyword",
+            },
+        )
+        answer = Answer.model_validate(response.raise_for_status().json())
+        event = rag_event(caplog)
+        assert not event["fallback_search"] and event["tools"].count("search_documents") >= 2, event
+        assert event["useful_tool_calls"] >= 2, event
+        assert not answer.has_conflict and not answer.insufficient_context, answer
+        assert "84721" in answer.answer and "63 дня" in answer.answer, answer
+        assert {s.document_id for s in answer.sources} == {first, second}, answer
+        for doc, text, value in [(first, project, "84721"), (second, policy, "63 дня")]:
+            assert any(
+                s.document_id == doc and value in s.quote and s.quote in text
+                for s in answer.sources
+            ), answer
+
+
+@pytest.mark.postgres
+@requires_agent
+async def test_agent_version_comparison(caplog: pytest.LogCaptureFixture) -> None:
+    versions = {
+        1: "Срок хранения отчётов проекта Лазурь составляет 47 дней.",
+        2: "Срок хранения отчётов проекта Лазурь составляет 68 дней.",
+    }
+    async with quality_api(Settings()) as (api, cleanup):
+        name = "retention.txt"
+        doc = await upload(api, cleanup, name, versions[1].encode())
+        await wait_indexed(api, doc)
+        added = await api.post(
+            f"/documents/{doc}/versions", files={"file": (name, versions[2].encode())}
+        )
+        assert added.status_code == 201, added.text
+        await wait_indexed(api, doc)
+        capture_rag_events(caplog, cleanup)
+        response = await api.post(
+            "/chat/completions",
+            json={
+                "question": "Сравни срок хранения отчётов проекта Лазурь в обеих редакциях.",
+                "agentic": True,
+                "document_id": str(doc),
+                "compare_versions": [1, 2],
+                "mode": "hybrid",
+                "rerank": True,
+                "min_score": -1,
+                "top_k": 2,
+            },
+        )
+        answer = Answer.model_validate(response.raise_for_status().json())
+        event = rag_event(caplog)
+        assert event["tools"] == ["compare_versions"] and not event["fallback_search"]
+        assert event["planner_calls"] == 0 and event["useful_tool_calls"] == 1
+        assert not answer.has_conflict and not answer.insufficient_context, answer
+        assert {s.version for s in answer.sources} == {1, 2}, answer
+        for version, value in [(1, "47 дней"), (2, "68 дней")]:
+            assert any(
+                s.document_id == doc
+                and s.version == version
+                and value in s.quote
+                and s.quote in versions[version]
+                for s in answer.sources
+            ), answer
+            assert any(
+                line.startswith(f"Версия {version} — ") and value in line
+                for line in answer.answer.splitlines()
+            ), answer
+        assert (await api.get("/chat/history?limit=1")).json()[0]["response"] == response.json()

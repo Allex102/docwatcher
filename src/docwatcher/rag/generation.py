@@ -3,7 +3,7 @@ import asyncio
 from docwatcher.config import Settings
 from docwatcher.dto.rag import GeneratedAnswer, Neighbors
 from docwatcher.exceptions import LLMUnavailable
-from docwatcher.llm.provider import LanguageModel
+from docwatcher.llm.provider import LanguageModel, TokenTotals
 from docwatcher.schemas import Answer, Completion, Passage
 from docwatcher.schemas.llm import EvidenceSelection
 
@@ -21,13 +21,20 @@ class Generator:
         self.slot = asyncio.Semaphore(1)
 
     async def _review_conflict(
-        self, question: str, context: list[Passage], raw: str, answer: Answer, extractive: bool
+        self,
+        question: str,
+        context: list[Passage],
+        raw: str,
+        answer: Answer,
+        extractive: bool,
+        tokens: TokenTotals,
     ) -> tuple[Answer, str]:
         """Only remove redundant claims. Never let a second pass rewrite evidence."""
         prompt = selection_messages(question, answer.sources)
         if await self.model.count_tokens(prompt) > self.budget:
             return answer, "context_limit"
         review = await self.model.complete(prompt, EvidenceSelection.model_json_schema())
+        tokens.add(review.prompt_tokens, review.completion_tokens)
         if review.finish_reason != "stop":
             return answer, "incomplete"
         try:
@@ -60,6 +67,7 @@ class Generator:
         if not passages:
             return GeneratedAnswer(abstain("no_results"), [])
         review_status = None
+        tokens = TokenTotals()
         try:
             async with asyncio.timeout(self.timeout), self.slot:
                 with measure(timings, "context_build_ms"):
@@ -72,6 +80,7 @@ class Generator:
                     output = await self.model.complete(
                         messages(question, context), Completion.model_json_schema()
                     )
+                tokens.add(output.prompt_tokens, output.completion_tokens)
                 if output.finish_reason == "length":
                     answer = abstain("generation_limit")
                 elif output.finish_reason != "stop":
@@ -81,8 +90,8 @@ class Generator:
                 if answer.has_conflict and len(answer.sources) > 2:
                     with measure(timings, "conflict_review_ms"):
                         answer, review_status = await self._review_conflict(
-                            question, context, output.content, answer, extractive
+                            question, context, output.content, answer, extractive, tokens
                         )
         except TimeoutError as exc:
             raise LLMUnavailable from exc
-        return GeneratedAnswer(answer, context, output, review_status)
+        return GeneratedAnswer(answer, context, output, review_status, tokens)

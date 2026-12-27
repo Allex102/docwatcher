@@ -412,8 +412,8 @@ async def test_conflict_review_preserves_distinct_evidence(
 
     hits = [passage(f"Лимит расходов составляет {limit} рублей.") for limit in (250, 250, 500, 750)]
     claims = [{"source": i, "quote": p.content, "text": p.content} for i, p in enumerate(hits, 1)]
-    draft = Generation(json.dumps({"claims": claims, "has_conflict": True}), "stop")
-    review = Generation(json.dumps({"keep": keep}), "stop")
+    draft = Generation(json.dumps({"claims": claims, "has_conflict": True}), "stop", 120, 35)
+    review = Generation(json.dumps({"keep": keep}), "stop", 90, 8)
     model = Mock(
         count_tokens=AsyncMock(return_value=100),
         complete=AsyncMock(side_effect=[draft, review]),
@@ -423,6 +423,18 @@ async def test_conflict_review_preserves_distinct_evidence(
     )
     assert generated.answer.has_conflict
     assert generated.review_status == status
+    assert (generated.tokens.calls, generated.tokens.prompt, generated.tokens.completion) == (
+        2,
+        210,
+        43,
+    )
     assert [s.document_id for s in generated.answer.sources] == [
         hits[i - 1].document_id for i in expected
     ]
+
+
+def test_quality_latency_inclusive_percentiles() -> None:
+    from tests.rag_quality import latency
+
+    assert latency([100, 0, 20]) == "mean=40  P50=20  P95=92"
+    assert latency([35]) == "mean=35  P50=35  P95=35"

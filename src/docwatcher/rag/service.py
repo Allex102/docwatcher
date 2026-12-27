@@ -5,9 +5,11 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from time import perf_counter
 
+from docwatcher.agents.enums import StopReason
+from docwatcher.agents.metrics import AgentRun
 from docwatcher.documents.service import DocumentService
 from docwatcher.dto import Result
-from docwatcher.exceptions import SearchUnavailable
+from docwatcher.exceptions import LLMUnavailable, SearchUnavailable
 from docwatcher.schemas import Answer, Filters, HistoryItem, Hit, Passage, Question, Search
 
 from .citations import abstain
@@ -122,14 +124,30 @@ class RAGService:
         return [r.passage for r in results]
 
     async def answer(self, request: Question) -> Answer:
+        run = AgentRun()
+        if not request.agentic:
+            return await self._answer(request, run)
+        # One deadline from membership check through planning, generation and
+        # history. The generator's own safety timeout cannot extend this one.
+        deadline = asyncio.timeout(self.generator.timeout)
+        try:
+            async with deadline:
+                return await self._answer(request, run)
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            run.stop_reason = run.stop_reason or StopReason.TIMEOUT
+            logger.warning(json.dumps({"event": "rag_agent_timeout", **run.fields()}))
+            raise LLMUnavailable from exc
+
+    async def _answer(self, request: Question, run: AgentRun) -> Answer:
         started = perf_counter()
         timings: dict[str, float] = {}
-        calls: list[str] = []
         if request.agentic:
             from docwatcher.agents.graph import retrieve as agent_retrieve
 
             with measure(timings, "agent_ms"):
-                results = await agent_retrieve(self, request, timings, calls)
+                results = await agent_retrieve(self, request, timings, run)
         else:
             results = await self.retrieve(request.question, request, timings)
         adjacent = None
@@ -169,8 +187,10 @@ class RAGService:
                     "rerank": request.rerank,
                     "extractive": request.extractive,
                     "agentic": request.agentic,
-                    "tools": calls,
-                    "tool_calls": len(calls),
+                    **run.fields(),
+                    "generation_calls": generated.tokens.calls,
+                    "generation_prompt_tokens": generated.tokens.prompt,
+                    "generation_completion_tokens": generated.tokens.completion,
                     "retrieval_ms": round((retrieved - started) * 1000),
                     "generation_ms": round((finished - retrieved) * 1000),
                     "total_ms": round((perf_counter() - started) * 1000),

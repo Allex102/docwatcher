@@ -1,8 +1,8 @@
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID
 
-from docwatcher.llm.provider import Generation
+from docwatcher.llm.provider import Generation, TokenTotals
 from docwatcher.schemas import Answer, Hit, Passage
 
 # Document, version, page and chunk index -> page offset and original text.
@@ -22,3 +22,4 @@ class GeneratedAnswer:
     context: list[Passage]
     generation: Generation | None = None
     review_status: str | None = None
+    tokens: TokenTotals = field(default_factory=TokenTotals)
