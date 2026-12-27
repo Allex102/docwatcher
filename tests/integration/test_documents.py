@@ -32,6 +32,7 @@ from docwatcher.main import create_app
 from docwatcher.models import (
     Document,
     DocumentChunk,
+    DocumentGrant,
     DocumentVersion,
     IngestionEvent,
     Membership,
@@ -202,6 +203,50 @@ async def test_download_version(scenario: Scenario) -> None:
     assert (await client.get(url + "/1/download")).status_code == 503
 
 
+async def test_revoke_access_during_download(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, peer = scenario.client, scenario.peer_headers
+    factory = scenario.app.state.session_factory
+    created = await client.post(path, files=files)
+    doc_id = UUID(created.raise_for_status().json()["document_id"])
+    grant = DocumentGrant(
+        id=uuid4(),
+        tenant_id=UUID(client.headers["X-Tenant-ID"]),
+        document_id=doc_id,
+        user_id=UUID(peer["X-User-ID"]),
+    )
+    async with factory.begin() as session:
+        session.add(grant)
+    url = f"{path}/{doc_id}/versions/1/download"
+    assert (await client.get(url, headers=peer)).content == b"hello"
+
+    # Revoke while the storage call is in flight, after the first permission check.
+    fetched, resume = Event(), Event()
+    read = scenario.storage.read
+
+    def slow_read(key: str, size: int, digest: str) -> bytes:
+        data = read(key, size, digest)
+        fetched.set()
+        assert resume.wait(10)
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scenario.storage, "read", slow_read)
+        task = asyncio.create_task(client.get(url, headers=peer))
+        try:
+            assert await asyncio.to_thread(fetched.wait, 5)
+            assert scenario.app.state.engine.pool.checkedout() == 0
+            async with factory.begin() as session:
+                await session.delete(grant)
+        finally:
+            resume.set()
+            result = await task
+    assert result.status_code == 404
+    assert b"hello" not in result.content
+    assert (await client.get(url)).content == b"hello"
+
+
 async def test_delete_while_uploading(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
     client, storage = scenario.client, scenario.storage
     doc = await client.post(path, files=files)
@@ -236,10 +281,12 @@ async def test_failed_or_unconfirmed_commit(
     commits = 0
 
     @asynccontextmanager
-    async def interrupt_finalization(service: DocumentService) -> AsyncIterator[DocumentRepository]:
+    async def interrupt_finalization(
+        service: DocumentService, *, write: bool = False
+    ) -> AsyncIterator[DocumentRepository]:
         nonlocal commits
         commits += 1
-        async with transaction(service) as repo:
+        async with transaction(service, write=write) as repo:
             yield repo
             if commits == 2 and stage == "before_commit":
                 # Fail only at PostgreSQL COMMIT, after a successful PUT and flush.
@@ -255,6 +302,7 @@ async def test_failed_or_unconfirmed_commit(
     with monkeypatch.context() as patch:
         patch.setattr(DocumentService, "transaction", interrupt_finalization)
         response = await scenario.client.post(path, files=files)
+    assert commits == 2
     assert response.status_code == 500
     assert scenario.app.state.engine.pool.checkedout() == 0
     expected = 1 if stage == "after_commit" else 0

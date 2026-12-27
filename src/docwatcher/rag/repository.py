@@ -4,6 +4,7 @@ from sqlalchemy import ColumnElement, Select, and_, func, select, text, true, tu
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from docwatcher.auth.acl import readable, visible_context
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.dto.rag import Neighbors, Result
@@ -46,9 +47,7 @@ class RAGRepository:
             .join(DocumentVersion, DocumentVersion.document_id == Document.id)
             .join(VectorJob, VectorJob.version_id == DocumentVersion.id)
             .where(
-                Document.tenant_id == self.tenant,
-                Document.owner_id == self.owner,
-                Document.deleting.is_(False),
+                readable(self.tenant, self.owner),
                 Document.id == filters.document_id if filters.document_id else true(),
                 DocumentVersion.tenant_id == self.tenant,
                 DocumentVersion.status == VersionStatus.INDEXED,
@@ -248,9 +247,7 @@ class RAGRepository:
             locked = await self.session.scalars(
                 select(Document.id)
                 .where(
-                    Document.tenant_id == self.tenant,
-                    Document.owner_id == self.owner,
-                    Document.deleting.is_(False),
+                    readable(self.tenant, self.owner),
                     Document.id.in_(document_ids),
                 )
                 .order_by(Document.id)
@@ -284,7 +281,11 @@ class RAGRepository:
     async def history(self, limit: int, offset: int) -> list[HistoryItem]:
         turns = await self.session.scalars(
             select(ChatTurn)
-            .where(ChatTurn.tenant_id == self.tenant, ChatTurn.owner_id == self.owner)
+            .where(
+                ChatTurn.tenant_id == self.tenant,
+                ChatTurn.owner_id == self.owner,
+                visible_context(self.tenant, self.owner),
+            )
             .order_by(ChatTurn.created_at.desc(), ChatTurn.id.desc())
             .limit(limit)
             .offset(offset)

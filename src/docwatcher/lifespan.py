@@ -15,7 +15,10 @@ from docwatcher.documents.storage import DocumentStorage
 from docwatcher.indexing.embeddings import TEI
 from docwatcher.indexing.qdrant import Qdrant
 from docwatcher.llm.llama_cpp import LlamaCpp
+from docwatcher.middleware.limits import RateLimits
 from docwatcher.middleware.request_logging import configure_logging
+from docwatcher.observability import metrics
+from docwatcher.observability.tracing import langfuse
 from docwatcher.rag.generation import Generator
 from docwatcher.rag.reranking import TEIReranker
 from docwatcher.rag.retrieval import Retriever
@@ -28,6 +31,7 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
 
         async with AsyncExitStack() as stack:
             stack.enter_context(configure_logging(config.log_level))
+            stack.enter_context(metrics.serve(config))
             engine = create_async_engine(
                 database_url(config.db),
                 pool_pre_ping=True,
@@ -54,6 +58,7 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
                 await client(str(config.qdrant_url), config.qdrant_timeout),
                 config.qdrant_collection,
             )
+            app.state.tracer = await stack.enter_async_context(langfuse(config))
             app.state.retriever = Retriever(provider, store, config.cache_limit)
             app.state.reranker = TEIReranker(
                 await client(str(config.reranker_url), config.reranker_timeout),
@@ -64,6 +69,7 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
             )
             app.state.storage = storage
             app.state.settings = config
+            app.state.limits = RateLimits(config)
             app.state.engine = engine
             app.state.session_factory = factory
             try:
@@ -77,6 +83,8 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
                     app.state.session_factory,
                     app.state.engine,
                     app.state.settings,
+                    app.state.limits,
+                    app.state.tracer,
                 )
 
     return lifespan

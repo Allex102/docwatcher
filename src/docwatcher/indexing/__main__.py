@@ -10,6 +10,7 @@ from sqlalchemy.pool import NullPool
 
 from docwatcher.config import Settings
 from docwatcher.database import database_url
+from docwatcher.observability import metrics
 
 from .embeddings import TEI, Embeddings
 from .qdrant import Qdrant
@@ -81,15 +82,16 @@ async def main() -> None:
                 logger.error(
                     json.dumps({"event": "model_probe_failed", "type": type(exc).__name__})
                 )
-            async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(
-                    periodic_reconcile(
-                        engine, settings.s3.bucket, store, settings.indexer_reconcile_seconds
+            with metrics.serve(settings):
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(
+                        periodic_reconcile(
+                            engine, settings.s3.bucket, store, settings.indexer_reconcile_seconds
+                        )
                     )
-                )
-                while True:
-                    if not await run_once(engine, settings.s3.bucket, embed, store):
-                        await asyncio.sleep(settings.indexer_poll_seconds)
+                    while True:
+                        if not await run_once(engine, settings.s3.bucket, embed, store):
+                            await asyncio.sleep(settings.indexer_poll_seconds)
     finally:
         await engine.dispose()
 

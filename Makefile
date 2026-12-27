@@ -1,4 +1,4 @@
-.PHONY: all build-all test-all build up stop down logs migrate makemigration test test-integration test-ingestion vectors rag test-vectors test-rag test-rag-quality advanced test-advanced test-agent test-reranker test-retrieval-quality lint format shell db hooks-install hooks
+.PHONY: monitoring test-monitoring all build-all test-all build up stop down logs migrate makemigration test test-auth test-integration test-ingestion vectors rag test-vectors test-rag test-rag-quality advanced test-advanced test-agent test-reranker test-retrieval-quality lint format shell db hooks-install hooks
 
 export LOCAL_UID ?= $(shell id -u)
 export LOCAL_GID ?= $(shell id -g)
@@ -10,13 +10,13 @@ up:
 	docker compose up --no-build --wait
 
 stop:
-	docker compose --profile vectors --profile rag --profile advanced stop
+	docker compose --profile vectors --profile rag --profile advanced --profile monitoring stop
 
 down:
-	docker compose --profile vectors --profile rag --profile advanced down
+	docker compose --profile vectors --profile rag --profile advanced --profile monitoring down
 
 logs:
-	docker compose --profile vectors --profile rag --profile advanced logs -f
+	docker compose --profile vectors --profile rag --profile advanced --profile monitoring logs -f
 
 migrate:
 	docker compose exec backend alembic upgrade head
@@ -26,6 +26,19 @@ makemigration:
 
 test:
 	docker compose exec backend pytest -p no:cacheprovider
+
+monitoring:
+	docker compose --profile monitoring up --wait prometheus grafana
+
+test-monitoring:
+	docker compose exec -T -e APP_ENV=testing -e LANGFUSE_ENABLED=false -e RUN_MONITORING_TESTS=1 \
+		backend pytest -p no:cacheprovider tests/test_observability.py tests/integration/test_monitoring.py
+	docker compose exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
+
+test-auth:
+	docker compose exec -T backend alembic current --check-heads
+	docker compose exec -T -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 backend pytest -p no:cacheprovider \
+		tests/test_auth.py tests/integration/test_auth.py tests/integration/test_advanced_rag.py
 
 test-integration:
 	docker compose exec -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 -e RUN_STORAGE_TESTS=1 backend pytest -p no:cacheprovider -m postgres

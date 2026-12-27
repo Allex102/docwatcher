@@ -12,6 +12,7 @@ class Tenant(Record, Base):
     __tablename__ = "tenants"
 
     name: Mapped[str]
+    suspended: Mapped[bool] = mapped_column(server_default="false")
 
 
 class User(Record, Base):
@@ -21,6 +22,7 @@ class User(Record, Base):
 
     email: Mapped[str] = mapped_column(unique=True)
     password_hash: Mapped[str]
+    is_superadmin: Mapped[bool] = mapped_column(server_default="false")
 
 
 class Membership(Base):
@@ -31,3 +33,4 @@ class Membership(Base):
     tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
     role: Mapped[str]
+    blocked: Mapped[bool] = mapped_column(server_default="false")

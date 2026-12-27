@@ -3,10 +3,12 @@ from uuid import UUID, uuid4
 from sqlalchemy import Select, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from docwatcher.auth.access import active_session, membership
+from docwatcher.auth.acl import readable
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
-from docwatcher.exceptions import DocumentNotFound, Forbidden, IngestionConflict
-from docwatcher.models import ChatTurn, Document, DocumentVersion, IngestionEvent, Membership
+from docwatcher.exceptions import DocumentNotFound, IngestionConflict
+from docwatcher.models import ChatTurn, Document, DocumentVersion, IngestionEvent
 from docwatcher.models.documents import PendingUpload
 from docwatcher.models.indexing import enqueue, lock_key, suspend
 
@@ -16,16 +18,19 @@ class DocumentRepository:
         self.session = session
         self.tenant = tenant
         self.owner = owner
-        self.scope = select(Document).where(
+        self.owned = select(Document).where(
             Document.tenant_id == tenant, Document.owner_id == owner
         )
 
-    async def check_membership(self) -> None:
-        if await self.session.get(Membership, (self.tenant, self.owner)) is None:
-            raise Forbidden
+    async def check_membership(
+        self, session_id: UUID | None = None, *, write: bool = False
+    ) -> None:
+        member = await membership(self.session, self.tenant, self.owner, write=write)
+        if session_id is not None:
+            await active_session(self.session, member, session_id)
 
     async def get(self, doc_id: UUID, *, lock: bool = False, deleting: bool = False) -> Document:
-        query = self.scope.where(Document.id == doc_id)
+        query = self.owned.where(Document.id == doc_id)
         if not deleting:
             query = query.where(Document.deleting.is_(False))
         if lock:
@@ -35,9 +40,18 @@ class DocumentRepository:
             raise DocumentNotFound
         return doc
 
+    async def readable_document(self, doc_id: UUID) -> Document:
+        doc = await self.session.scalar(
+            select(Document).where(Document.id == doc_id, readable(self.tenant, self.owner))
+        )
+        if doc is None:
+            raise DocumentNotFound
+        return doc
+
     async def list_documents(self, limit: int, offset: int) -> list[Document]:
         query = (
-            self.scope.where(Document.deleting.is_(False))
+            select(Document)
+            .where(readable(self.tenant, self.owner))
             .order_by(Document.created_at.desc(), Document.id)
             .limit(limit)
             .offset(offset)
@@ -87,7 +101,6 @@ class DocumentRepository:
         await self.session.execute(
             delete(ChatTurn).where(
                 ChatTurn.tenant_id == self.tenant,
-                ChatTurn.owner_id == self.owner,
                 ChatTurn.documents.contains([str(doc.id)]),
             )
         )

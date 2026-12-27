@@ -18,6 +18,7 @@ from docwatcher.ingestion.outbox import Factory, lock_job
 from docwatcher.ingestion.parser import parse
 from docwatcher.models import DocumentChunk
 from docwatcher.models.indexing import enqueue
+from docwatcher.observability import metrics
 from docwatcher.schemas import Message
 
 logger = logging.getLogger("docwatcher.ingestion")
@@ -36,6 +37,7 @@ async def process(
     try:
         result = await _process(factory, storage, settings, message)
     finally:
+        metrics.jobs.labels("ingestion", result).observe(monotonic() - started)
         logger.info(
             json.dumps(
                 {

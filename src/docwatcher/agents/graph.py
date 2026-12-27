@@ -107,7 +107,7 @@ async def retrieve(
             return END
         return "execute" if state["pending"] else "plan"
 
-    # No persistence or external traces. Verify membership before sending
+    # No persistence or LangSmith payload tracing. Verify membership before sending
     # even the first question to the planner, without holding SQL open.
     with tracing_context(enabled=False):
         async with service.transaction():

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.models import Document, DocumentChunk, DocumentVersion, VectorCollection, VectorJob
 from docwatcher.models.indexing import lock_key, retire
+from docwatcher.observability import metrics
 
 from .embeddings import TEI, Embeddings, ModelMismatch
 from .qdrant import Qdrant
@@ -207,6 +208,7 @@ async def _execute(conn: AsyncConnection, job: VectorJob, embed: Embeddings, sto
             except (httpx.HTTPError, ValueError, KeyError, TypeError):
                 logger.warning(json.dumps({"event": "cleanup_deferred", "run_id": str(job.run_id)}))
     finally:
+        metrics.jobs.labels("indexing", result).observe(monotonic() - started)
         logger.info(
             json.dumps(
                 {

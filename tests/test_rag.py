@@ -333,6 +333,7 @@ async def test_empty_search_saves_refusal_in_scoped_history() -> None:
     from docwatcher.rag.service import RAGService
 
     session = Mock(spec=AsyncSession)
+    session.scalar.return_value = Mock(role="owner", blocked=False)
     session.scalars.return_value = []
     factory = Mock()
     factory.begin.return_value = nullcontext(session)

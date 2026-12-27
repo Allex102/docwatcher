@@ -43,7 +43,7 @@ async def add_version(document_id: UUID, file: UploadFile, service: Service) -> 
     "",
     response_model=list[Summary],
     summary="Получить список документов",
-    description="Возвращает документы владельца от новых к старым.",
+    description="Возвращает свои и доступные для чтения документы от новых к старым.",
 )
 async def documents(
     service: Service,
@@ -62,6 +62,7 @@ async def details(document_id: UUID, service: Service) -> Details:
     doc, versions = await service.details(document_id)
     return Details(
         id=doc.id,
+        owner_id=doc.owner_id,
         title=doc.title,
         created_at=doc.created_at,
         versions=[Version.model_validate(v) for v in versions],

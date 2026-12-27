@@ -6,6 +6,7 @@ import httpx
 
 from docwatcher.config import Settings
 from docwatcher.exceptions import LLMUnavailable
+from docwatcher.observability import tracing
 from docwatcher.schemas import Timings, Usage
 
 from .planner import Plan, ToolCall, ToolMessages, ToolSchemas
@@ -82,6 +83,9 @@ class LlamaCpp:
             body = response.raise_for_status().json()
             choice = body["choices"][0]
             usage = Usage.model_validate(body.get("usage") or {})
+            tracing.usage(
+                "planner", self.settings.llm_model, usage.prompt_tokens, usage.completion_tokens
+            )
             calls = choice["message"].get("tool_calls")
             if choice["finish_reason"] == "stop" and not calls:
                 return Plan(None, usage)
@@ -124,6 +128,9 @@ class LlamaCpp:
             body = response.raise_for_status().json()
             choice = body["choices"][0]
             usage = Usage.model_validate(body.get("usage") or {})
+            tracing.usage(
+                "generation", self.settings.llm_model, usage.prompt_tokens, usage.completion_tokens
+            )
             timings = Timings.model_validate(body.get("timings") or {})
             return Generation(
                 content=choice["message"]["content"],

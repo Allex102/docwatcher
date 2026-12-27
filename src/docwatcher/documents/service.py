@@ -27,7 +27,10 @@ class DocumentService:
         tenant: UUID,
         owner: UUID,
         settings: Settings,
+        *,
+        session_id: UUID | None = None,
     ):
+        self.session_id = session_id
         self.factory = factory
         self.storage = storage
         self.tenant = tenant
@@ -35,29 +38,29 @@ class DocumentService:
         self.settings = settings
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[DocumentRepository]:
+    async def transaction(self, *, write: bool = False) -> AsyncIterator[DocumentRepository]:
         async with self.factory.begin() as session:
             repo = DocumentRepository(session, self.tenant, self.owner)
-            await repo.check_membership()
+            await repo.check_membership(self.session_id, write=write)
             yield repo
 
     async def upload(
         self, filename: str, stream: BinaryIO, doc_id: UUID | None = None
     ) -> DocumentVersion:
-        storage = self.storage
-        if not storage:
-            raise StorageUnavailable
-        info = await to_thread.run_sync(inspect_file, filename, stream)
         target = doc_id or uuid4()
         key = f"{self.tenant}/{target}/{uuid4()}"
-        async with self.transaction() as repo:
+        async with self.transaction(write=True) as repo:
+            storage = self.storage
+            if not storage:
+                raise StorageUnavailable
             if doc_id is not None:
                 await repo.get(target)
+            info = await to_thread.run_sync(inspect_file, filename, stream)
             await repo.save(PendingUpload(bucket=storage.bucket, object_key=key))
 
         try:
             await to_thread.run_sync(storage.put, key, stream, info.size)
-            async with self.transaction() as repo:
+            async with self.transaction(write=True) as repo:
                 if not await repo.finish_upload(storage.bucket, key):
                     raise StorageUnavailable
                 if doc_id is None:
@@ -90,15 +93,18 @@ class DocumentService:
             raise
 
     async def download(self, doc_id: UUID, number: int) -> tuple[str, bytes]:
-        if not self.storage:
-            raise StorageUnavailable
         async with self.transaction() as repo:
-            doc = await repo.get(doc_id)
+            if not self.storage:
+                raise StorageUnavailable
+            doc = await repo.readable_document(doc_id)
             version = await repo.version(doc, number)
-        content = await to_thread.run_sync(
-            self.storage.read, version.object_key, version.size_bytes, version.content_hash
-        )
-        return version.filename, content
+            filename = version.filename
+            key, size, digest = version.object_key, version.size_bytes, version.content_hash
+        content = await to_thread.run_sync(self.storage.read, key, size, digest)
+        # Storage I/O runs outside the transaction. Access may have changed.
+        async with self.transaction() as repo:
+            await repo.readable_document(doc_id)
+        return filename, content
 
     async def list_documents(self, limit: int, offset: int) -> list[Document]:
         async with self.transaction() as repo:
@@ -106,14 +112,14 @@ class DocumentService:
 
     async def details(self, doc_id: UUID) -> tuple[Document, list[DocumentVersion]]:
         async with self.transaction() as repo:
-            doc = await repo.get(doc_id)
+            doc = await repo.readable_document(doc_id)
             return doc, await repo.versions(doc)
 
     async def delete(self, doc_id: UUID) -> None:
-        if not self.storage:
-            raise StorageUnavailable
         # Commit the tombstone first. A failed cleanup can then be retried safely.
-        async with self.transaction() as repo:
+        async with self.transaction(write=True) as repo:
+            if not self.storage:
+                raise StorageUnavailable
             doc = await repo.get(doc_id, lock=True, deleting=True)
             await repo.hide(doc)
             versions = await repo.versions(doc)
@@ -122,18 +128,18 @@ class DocumentService:
             keys = [version.object_key for version in versions]
         for key in keys:
             await to_thread.run_sync(self.storage.remove, key)
-        async with self.transaction() as repo:
+        async with self.transaction(write=True) as repo:
             doc = await repo.get(doc_id, lock=True, deleting=True)
             await repo.purge(doc)
 
     async def reprocess(self, doc_id: UUID, number: int) -> DocumentVersion:
-        if not self.storage:
-            raise StorageUnavailable
-        async with self.transaction() as repo:
+        async with self.transaction(write=True) as repo:
+            if not self.storage:
+                raise StorageUnavailable
             return await repo.reprocess(doc_id, number, self.storage.bucket)
 
     async def reindex(self, doc_id: UUID) -> int:
-        if not self.storage:
-            raise StorageUnavailable
-        async with self.transaction() as repo:
+        async with self.transaction(write=True) as repo:
+            if not self.storage:
+                raise StorageUnavailable
             return await repo.reindex(doc_id, self.storage.bucket, self.settings)

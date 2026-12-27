@@ -12,6 +12,7 @@ from docwatcher.documents.storage import DocumentStorage
 from docwatcher.ingestion.enums import KafkaTopics
 from docwatcher.ingestion.outbox import PUBLISH_LEASE, Factory, publish_batch, recover
 from docwatcher.ingestion.pipeline import process
+from docwatcher.observability import metrics, queues
 from docwatcher.schemas import Message
 
 logger = logging.getLogger("docwatcher.ingestion")
@@ -25,6 +26,7 @@ async def publish(factory: Factory, bucket: str, producer: AIOKafkaProducer) -> 
                 message.model_dump_json(exclude_none=True).encode(),
                 key=message.version_id.bytes,
             )
+            metrics.published.labels("dlq" if message.error_code else "ingestion").inc()
 
     loop = asyncio.get_running_loop()
     next_check = 0.0
@@ -62,6 +64,7 @@ async def consume(
                     "offset": record.offset,
                 }
                 await producer.send_and_wait(KafkaTopics.DLQ, json.dumps(failure).encode())
+                metrics.published.labels("dlq").inc()
             else:
                 await process(factory, storage, settings, message)
 
@@ -92,18 +95,26 @@ async def main() -> None:
             count = await recover(factory, settings.s3.bucket, apply=args.apply)
             print(json.dumps({"dry_run": not args.apply, "count": count}))
             return
-        async with AIOKafkaProducer(
-            bootstrap_servers=settings.kafka_bootstrap_servers, enable_idempotence=True
-        ) as producer:
-            logger.info("Starting %s", role)
-            if role == "publisher":
-                await publish(factory, settings.s3.bucket, producer)
-            else:
-                storage = DocumentStorage(settings.s3)
-                try:
-                    await consume(factory, storage, settings, producer)
-                finally:
-                    storage.close()
+        # Expose zero before the first delivery so increase() sees the first DLQ event.
+        metrics.published.labels("dlq")
+        if role == "publisher":
+            metrics.published.labels("ingestion")
+        with metrics.serve(settings):
+            async with AIOKafkaProducer(
+                bootstrap_servers=settings.kafka_bootstrap_servers, enable_idempotence=True
+            ) as producer:
+                logger.info("Starting %s", role)
+                if role == "publisher":
+                    async with asyncio.TaskGroup() as tasks:
+                        if settings.metrics_port:
+                            tasks.create_task(queues.monitor(factory, settings.s3.bucket))
+                        await publish(factory, settings.s3.bucket, producer)
+                else:
+                    storage = DocumentStorage(settings.s3)
+                    try:
+                        await consume(factory, storage, settings, producer)
+                    finally:
+                        storage.close()
     finally:
         await engine.dispose()
 

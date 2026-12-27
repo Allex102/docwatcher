@@ -9,6 +9,7 @@ import httpx
 
 from docwatcher.config import DEFAULT_CACHE_LIMIT
 from docwatcher.indexing.enums import EmbeddingVars
+from docwatcher.observability import metrics
 
 
 class Provider(Protocol):
@@ -134,4 +135,5 @@ class Embeddings:
                 found[key] = self.cache[key] = normalize(vector)
                 if len(self.cache) > self.cache_limit:
                     self.cache.popitem(last=False)
+            metrics.embeddings.labels("query" if query else "passage").inc(len(batch))
         return [found[key].copy() for key in keys]
