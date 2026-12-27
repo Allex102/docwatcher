@@ -1,7 +1,9 @@
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
+
+ScoreType = Literal["cosine", "keyword", "rrf", "rerank", "adjacent"]
 
 
 class Source(BaseModel):
@@ -37,6 +39,7 @@ class Source(BaseModel):
         gt=0,
         description="Конечная позиция фрагмента в тексте",
     )
+    score_type: ScoreType = Field(default="cosine", description="Метод расчёта итоговой оценки")
     score: FiniteFloat = Field(
         description="Оценка релевантности фрагмента",
     )
@@ -46,10 +49,15 @@ class Source(BaseModel):
 
 
 class Filters(BaseModel):
-    """Параметры фильтрации и ограничения семантического поиска."""
+    """Параметры фильтрации и ограничения поиска."""
 
     model_config = ConfigDict(extra="forbid")
 
+    mode: Literal["semantic", "keyword", "hybrid"] = "semantic"
+    rerank: bool = Field(default=False, strict=True, description="Повторно ранжировать на CPU")
+    filename: str | None = Field(default=None, min_length=1, max_length=255, pattern=r"^[^\x00]+$")
+    page_from: int | None = Field(default=None, ge=1, le=5000)
+    page_to: int | None = Field(default=None, ge=1, le=5000)
     document_id: UUID | None = Field(
         default=None,
         description="Ограничить поиск конкретным документом",
@@ -68,5 +76,17 @@ class Filters(BaseModel):
         default=None,
         ge=-1,
         le=1,
-        description="Минимальная оценка косинусного сходства",
+        description="Порог косинусного сходства только для векторной части поиска",
     )
+
+    @model_validator(mode="after")
+    def check_filters(self) -> Self:
+        if self.page_from and self.page_to and self.page_from > self.page_to:
+            raise ValueError("page_from must not exceed page_to")
+        if (self.page_from or self.page_to) and self.format not in (None, "pdf"):
+            raise ValueError("Page filters require PDF")
+        if self.filename is not None and not self.filename.strip():
+            raise ValueError("Empty filename")
+        if self.mode == "keyword" and self.min_score is not None:
+            raise ValueError("min_score only applies to vector search")
+        return self

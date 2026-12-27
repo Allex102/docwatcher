@@ -11,7 +11,7 @@ router = APIRouter(prefix="/api/v1", tags=["rag"], max_body_size=32768)
 Service = Annotated[RAGService, Depends(get_rag_service)]
 
 
-@router.post("/search", summary="Найти фрагменты в своих документах")
+@router.post("/search", summary="Поиск по своим документам")
 async def search(request: Search, service: Service) -> list[Passage]:
     return await service.search(request)
 

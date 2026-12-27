@@ -954,7 +954,7 @@ async def test_vector_chat_waits_for_document_writer(
     vector_document: tuple[str, Embeddings, Qdrant],
     change: str,
 ) -> None:
-    from docwatcher.dto import GeneratedAnswer
+    from docwatcher.dto.rag import GeneratedAnswer, Neighbors
     from docwatcher.rag.citations import validate_answer
     from docwatcher.schemas import Passage
 
@@ -967,7 +967,15 @@ async def test_vector_chat_waits_for_document_writer(
     started, resume = asyncio.Event(), asyncio.Event()
 
     class SlowModel:
-        async def generate(self, question: str, passages: list[Passage]) -> GeneratedAnswer:
+        async def generate(
+            self,
+            question: str,
+            passages: list[Passage],
+            *,
+            extractive: bool = False,
+            adjacent: Neighbors | None = None,
+            timings: dict[str, float] | None = None,
+        ) -> GeneratedAnswer:
             started.set()
             await resume.wait()
             raw = '{"has_conflict":false,"claims":[{"text":"Greeting","source":1,"quote":"hello"}]}'
