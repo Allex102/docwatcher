@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from argparse import ArgumentParser
+from contextlib import closing
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition  # type: ignore[import-untyped]
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -10,6 +11,7 @@ from docwatcher.config import Settings
 from docwatcher.database import database_url
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.ingestion.enums import KafkaTopics
+from docwatcher.ingestion.maintenance import maintain
 from docwatcher.ingestion.outbox import PUBLISH_LEASE, Factory, publish_batch, recover
 from docwatcher.ingestion.pipeline import process
 from docwatcher.observability import metrics, queues
@@ -104,17 +106,15 @@ async def main() -> None:
                 bootstrap_servers=settings.kafka_bootstrap_servers, enable_idempotence=True
             ) as producer:
                 logger.info("Starting %s", role)
-                if role == "publisher":
-                    async with asyncio.TaskGroup() as tasks:
-                        if settings.metrics_port:
-                            tasks.create_task(queues.monitor(factory, settings.s3.bucket))
-                        await publish(factory, settings.s3.bucket, producer)
-                else:
-                    storage = DocumentStorage(settings.s3)
-                    try:
+                with closing(DocumentStorage(settings.s3)) as storage:
+                    if role == "publisher":
+                        async with asyncio.TaskGroup() as tasks:
+                            tasks.create_task(maintain(factory, storage))
+                            if settings.metrics_port:
+                                tasks.create_task(queues.monitor(factory, settings.s3.bucket))
+                            await publish(factory, settings.s3.bucket, producer)
+                    else:
                         await consume(factory, storage, settings, producer)
-                    finally:
-                        storage.close()
     finally:
         await engine.dispose()
 

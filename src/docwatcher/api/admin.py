@@ -14,6 +14,7 @@ from docwatcher.models import (
     AuditEvent,
     AuthSession,
     Document,
+    DocumentGrant,
     Invitation,
     Membership,
     Tenant,
@@ -29,6 +30,7 @@ from docwatcher.schemas.auth import (
     Invite,
     Member,
     TenantInfo,
+    TransferDocument,
 )
 
 from .pagination import Limit, Offset
@@ -150,6 +152,62 @@ async def documents(
             .offset(offset)
         )
     )
+
+
+@router.post("/documents/{document_id}/transfer", status_code=204)
+async def transfer_document(
+    document_id: UUID, data: TransferDocument, actor: Admin, db: SessionDep
+) -> None:
+    if data.owner_id in {actor.user_id, data.previous_owner_id}:
+        raise Forbidden
+    # Serialize with role changes and unblocking. Lock members before documents,
+    # as document writers do. No ownership changes outside the actor's scope.
+    rows = await db.scalars(
+        select(Membership)
+        .where(
+            Membership.tenant_id == actor.tenant_id,
+            Membership.user_id.in_([data.previous_owner_id, data.owner_id]),
+        )
+        .order_by(Membership.user_id)
+        .with_for_update(read=True)
+    )
+    members_by_id = {m.user_id: m for m in rows}
+    previous = members_by_id.get(data.previous_owner_id)
+    recipient = members_by_id.get(data.owner_id)
+    if previous is None or recipient is None:
+        raise HTTPException(404)
+    if (
+        not can_manage(actor.role, previous.role)
+        or not can_manage(actor.role, recipient.role)
+        or recipient.role == "viewer"
+        or recipient.blocked
+        or await db.scalar(select(User.password_hash).where(User.id == recipient.user_id)) == "!"
+    ):
+        raise Forbidden
+    if not previous.blocked:
+        raise HTTPException(409)
+    doc = await db.scalar(
+        select(Document)
+        .where(
+            Document.id == document_id,
+            Document.tenant_id == actor.tenant_id,
+            Document.deleting.is_(False),
+        )
+        .with_for_update()
+    )
+    if doc is None:
+        raise HTTPException(404)
+    if doc.owner_id != previous.user_id:
+        raise HTTPException(409)
+    # A new owner explicitly chooses who can see existing and future versions.
+    await db.execute(
+        delete(DocumentGrant).where(
+            DocumentGrant.tenant_id == actor.tenant_id, DocumentGrant.document_id == doc.id
+        )
+    )
+    doc.owner_id = recipient.user_id
+    audit(db, actor, "document.transferred_from", previous.user_id, resource=doc.id)
+    audit(db, actor, "document.transferred_to", recipient.user_id, resource=doc.id)
 
 
 @router.get("/tenants", response_model=list[TenantInfo])

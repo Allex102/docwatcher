@@ -20,7 +20,7 @@ from docwatcher.dependencies.auth import AuthConfig, CurrentUser
 from docwatcher.exceptions import Forbidden
 from docwatcher.exceptions.handler import error_response
 from docwatcher.middleware.limits import limit_auth
-from docwatcher.models import AuthSession, Invitation, Membership, Tenant, User
+from docwatcher.models import AuditEvent, AuthSession, Invitation, Membership, Tenant, User
 from docwatcher.schemas.auth import (
     AcceptInvite,
     Login,
@@ -61,14 +61,36 @@ async def register(data: Register, settings: AuthConfig, db: SessionDep) -> Toke
     return start_session(db, member, settings)
 
 
-@router.post("/login")
-async def login(data: Login, settings: AuthConfig, db: SessionDep) -> TokenPair:
+@router.post("/login", response_model=TokenPair)
+async def login(
+    data: Login, request: Request, settings: AuthConfig, db: SessionDep
+) -> TokenPair | Response:
     user = await db.scalar(select(User).where(User.email == data.email.lower()))
     valid = await verify_password(data.password, user.password_hash if user else None)
-    if not valid or user is None:
-        raise unauthorized()
-    member = await membership(db, data.tenant_id, user.id)
-    return start_session(db, member, settings)
+    if valid and user is not None:
+        try:
+            member = await membership(db, data.tenant_id, user.id)
+        except Forbidden:
+            failure = Forbidden.status_code
+        else:
+            return start_session(db, member, settings)
+    else:
+        failure = 401
+
+    # An unverified caller cannot be recorded as the account owner. Only record
+    # a target in the tenant to which the account actually belongs.
+    if user is not None and await db.get(Membership, (data.tenant_id, user.id)) is not None:
+        db.add(
+            AuditEvent(
+                tenant_id=data.tenant_id, actor_id=None, target_id=user.id, action="login.failed"
+            )
+        )
+    # Return instead of raising so SessionDep commits the audit entry.
+    if failure == 401:
+        response = error_response(request, 401, "http_error", "Unauthorized")
+        response.headers["WWW-Authenticate"] = "Bearer"
+        return response
+    return error_response(request, Forbidden.status_code, Forbidden.code, Forbidden.detail)
 
 
 @router.post("/accept-invite", status_code=201)

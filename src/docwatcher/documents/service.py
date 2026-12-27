@@ -5,10 +5,12 @@ from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from anyio import to_thread
+from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docwatcher.config import Settings
+from docwatcher.documents.deletion import RETRY_DELAY, finish_deletion
 from docwatcher.documents.recovery import discard_upload
 from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.storage import DocumentStorage
@@ -65,13 +67,20 @@ class DocumentService:
                     raise StorageUnavailable
                 if doc_id is None:
                     doc = Document(
-                        id=target, tenant_id=self.tenant, owner_id=self.owner, title=info.name
+                        id=target,
+                        tenant_id=self.tenant,
+                        owner_id=self.owner,
+                        title=info.name,
+                        delete_bucket=storage.bucket,
                     )
                     await repo.save(doc)
                     number = 1
                 else:
                     # Recheck access and deletion after PUT, then serialize version numbering.
                     doc = await repo.get(target, lock=True)
+                    if doc.delete_bucket not in (None, storage.bucket):
+                        raise StorageUnavailable
+                    doc.delete_bucket = storage.bucket
                     number = await repo.next_version(doc)
                 version = DocumentVersion(
                     tenant_id=self.tenant,
@@ -98,12 +107,13 @@ class DocumentService:
                 raise StorageUnavailable
             doc = await repo.readable_document(doc_id)
             version = await repo.version(doc, number)
-            filename = version.filename
+            filename, version_id = version.filename, version.id
             key, size, digest = version.object_key, version.size_bytes, version.content_hash
         content = await to_thread.run_sync(self.storage.read, key, size, digest)
         # Storage I/O runs outside the transaction. Access may have changed.
         async with self.transaction() as repo:
             await repo.readable_document(doc_id)
+            repo.audit_document("document.downloaded", doc_id, version_id)
         return filename, content
 
     async def list_documents(self, limit: int, offset: int) -> list[Document]:
@@ -121,16 +131,20 @@ class DocumentService:
             if not self.storage:
                 raise StorageUnavailable
             doc = await repo.get(doc_id, lock=True, deleting=True)
+            if not doc.deleting:
+                repo.audit_document("document.deleted", doc_id)
             await repo.hide(doc)
+            # Pre-migration documents acquire a bucket on explicit DELETE only.
+            doc.delete_bucket = doc.delete_bucket or self.storage.bucket
+            bucket = doc.delete_bucket
+            doc.delete_retry_at = func.now() + RETRY_DELAY
             versions = await repo.versions(doc)
             for version in versions:
                 await retire(repo.session, version.id)
             keys = [version.object_key for version in versions]
-        for key in keys:
-            await to_thread.run_sync(self.storage.remove, key)
-        async with self.transaction(write=True) as repo:
-            doc = await repo.get(doc_id, lock=True, deleting=True)
-            await repo.purge(doc)
+        if bucket != self.storage.bucket:
+            raise StorageUnavailable
+        await finish_deletion(self.factory, self.storage, doc_id, keys)
 
     async def reprocess(self, doc_id: UUID, number: int) -> DocumentVersion:
         async with self.transaction(write=True) as repo:

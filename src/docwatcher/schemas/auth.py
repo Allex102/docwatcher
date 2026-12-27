@@ -110,7 +110,7 @@ class InvitationToken(BaseModel):
 class Event(BaseModel):
     id: UUID
     created_at: datetime
-    actor_id: UUID
+    actor_id: UUID | None
     target_id: UUID | None
     resource_id: UUID | None
     action: str
@@ -139,3 +139,8 @@ class TenantInfo(BaseModel):
     id: UUID
     name: str
     created_at: datetime
+
+
+class TransferDocument(Input):
+    previous_owner_id: UUID
+    owner_id: UUID

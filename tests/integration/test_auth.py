@@ -1,7 +1,9 @@
 """HTTP authentication and tenant isolation with a real PostgreSQL transaction."""
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import httpx
@@ -11,16 +13,17 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docwatcher.config import Settings
+from docwatcher.ingestion.maintenance import prune_expired
 from docwatcher.main import create_app
 from docwatcher.models import AuthSession, Document, Invitation, User
 from docwatcher.schemas.auth import TokenPair
+from tests.integration.jwt_api import PASSWORD, accept, authenticated_api, headers, invite, register
 
 pytestmark = [
     pytest.mark.postgres,
     pytest.mark.skipif(os.getenv("RUN_POSTGRES_TESTS") != "1", reason="Needs PostgreSQL"),
 ]
 
-PASSWORD = "a local test password"
 Factory = async_sessionmaker[AsyncSession]
 
 
@@ -52,33 +55,6 @@ async def client_db(
         yield api, factory
 
 
-def headers(pair: TokenPair) -> dict[str, str]:
-    return {"Authorization": f"Bearer {pair.access_token}"}
-
-
-async def register(api: httpx.AsyncClient, email: str) -> TokenPair:
-    result = await api.post(
-        "auth/register", json={"tenant_name": "Company", "email": email, "password": PASSWORD}
-    )
-    assert result.status_code == 201, result.text
-    assert result.headers["cache-control"] == "private, no-store"
-    return TokenPair.model_validate(result.json())
-
-
-async def invite(api: httpx.AsyncClient, actor: TokenPair, email: str, role: str) -> str:
-    result = await api.post(
-        "admin/invitations", headers=headers(actor), json={"email": email, "role": role}
-    )
-    assert result.status_code == 201, result.text
-    return str(result.json()["token"])
-
-
-async def accept(api: httpx.AsyncClient, token: str) -> TokenPair:
-    result = await api.post("auth/accept-invite", json={"token": token, "password": PASSWORD})
-    assert result.status_code == 201, result.text
-    return TokenPair.model_validate(result.json())
-
-
 async def test_rotation_and_revocation(client_db: tuple[httpx.AsyncClient, Factory]) -> None:
     api, factory = client_db
     email = f"{uuid4()}@example.org"
@@ -104,6 +80,10 @@ async def test_rotation_and_revocation(client_db: tuple[httpx.AsyncClient, Facto
     assert (
         await api.post("auth/login", json=credentials | {"password": PASSWORD + "!"})
     ).status_code == 401
+    events = (await api.get("admin/audit", headers=headers(owner))).json()
+    failed = next(e for e in events if e["action"] == "login.failed")
+    assert failed["actor_id"] is None and failed["target_id"] == str(owner.user_id)
+    assert email not in str(failed) and PASSWORD not in str(failed)
     another = TokenPair.model_validate((await api.post("auth/login", json=credentials)).json())
     assert len((await api.get("auth/sessions", headers=headers(owner))).json()) == 2
 
@@ -405,3 +385,94 @@ async def test_user_quotas(client_db: tuple[httpx.AsyncClient, Factory]) -> None
         for distinct in (owner, other_tenant):
             assert (await api.post(path, headers=headers(distinct), json=body)).status_code == 200
     assert (await api.get("chat/history", headers=user)).status_code == 200
+
+
+async def test_simultaneous_refresh() -> None:
+    # Each request gets an independent DB connection, unlike the savepoint fixture.
+    async with authenticated_api(Settings()) as (api, _, owner):
+        data = {"refresh_token": owner.refresh_token}
+        async with asyncio.timeout(15):
+            responses = await asyncio.gather(
+                api.post("auth/refresh", json=data), api.post("auth/refresh", json=data)
+            )
+        success, replay = sorted(responses, key=lambda r: r.status_code)
+        assert success.status_code == 200 and replay.status_code == 401
+        assert replay.json()["code"] == "invalid_refresh"
+        pair = TokenPair.model_validate(success.json())
+        assert (await api.get("auth/me", headers=headers(pair))).status_code == 401
+        assert (
+            await api.post("auth/refresh", json={"refresh_token": pair.refresh_token})
+        ).status_code == 401
+
+
+async def test_expired_credentials(client_db: tuple[httpx.AsyncClient, Factory]) -> None:
+    api, factory = client_db
+    owner = await register(api, f"{uuid4()}@example.org")
+    await invite(api, owner, f"{uuid4()}@example.org", "editor")
+    past = datetime(2000, 1, 1, tzinfo=UTC)
+    async with factory.begin() as db:
+        await db.execute(
+            update(AuthSession)
+            .where(AuthSession.tenant_id == owner.tenant_id)
+            .values(expires_at=past)
+        )
+        await db.execute(
+            update(Invitation)
+            .where(Invitation.tenant_id == owner.tenant_id)
+            .values(expires_at=past)
+        )
+    active = await register(api, f"{uuid4()}@example.org")
+    await invite(api, active, f"{uuid4()}@example.org", "viewer")
+    async with factory.begin() as db:
+        assert await prune_expired(db, limit=1) == 2
+        for model in (AuthSession, Invitation):
+            assert (
+                await db.scalar(select(model.id).where(model.tenant_id == owner.tenant_id)) is None
+            )
+            assert await db.scalar(select(model.id).where(model.tenant_id == active.tenant_id))
+    assert (await api.get("auth/me", headers=headers(owner))).status_code == 401
+    assert (await api.get("auth/me", headers=headers(active))).status_code == 200
+
+
+async def test_transfer_blocked_owner(client_db: tuple[httpx.AsyncClient, Factory]) -> None:
+    api, factory = client_db
+    owner = await register(api, f"{uuid4()}@example.org")
+    admin = await accept(api, await invite(api, owner, f"{uuid4()}@example.org", "admin"))
+    editor = await accept(api, await invite(api, admin, f"{uuid4()}@example.org", "editor"))
+    next_editor = await accept(api, await invite(api, admin, f"{uuid4()}@example.org", "editor"))
+    viewer = await accept(api, await invite(api, admin, f"{uuid4()}@example.org", "viewer"))
+    outsider = await register(api, f"{uuid4()}@example.org")
+    doc_id = uuid4()
+    async with factory.begin() as db:
+        db.add(
+            Document(
+                id=doc_id, tenant_id=owner.tenant_id, owner_id=editor.user_id, title="report.txt"
+            )
+        )
+    doc = f"documents/{doc_id}"
+    url = f"admin/{doc}/transfer"
+    data = {"previous_owner_id": str(editor.user_id), "owner_id": str(next_editor.user_id)}
+    manager = headers(admin)
+    (await api.put(f"{doc}/acl/user/{viewer.user_id}", headers=headers(editor))).raise_for_status()
+    assert (await api.post(url, json=data, headers=manager)).status_code == 409
+    (
+        await api.patch(f"admin/members/{editor.user_id}", headers=manager, json={"blocked": True})
+    ).raise_for_status()
+    assert (await api.post(url, json=data, headers=headers(next_editor))).status_code == 403
+    for target, expected in ((admin, 403), (owner, 403), (viewer, 403), (outsider, 404)):
+        response = await api.post(
+            url, json=data | {"owner_id": str(target.user_id)}, headers=manager
+        )
+        assert response.status_code == expected
+    assert (await api.post(url, json=data, headers=manager)).status_code == 204
+    assert (await api.post(url, json=data, headers=manager)).status_code == 409
+    assert (await api.get(doc, headers=headers(next_editor))).json()["owner_id"] == str(
+        next_editor.user_id
+    )
+    assert (await api.get(doc, headers=headers(viewer))).status_code == 404
+    assert (await api.get(doc, headers=manager)).status_code == 404
+    events = (await api.get("admin/audit?limit=100", headers=manager)).json()
+    assert {(e["action"], e["target_id"]) for e in events if e["resource_id"] == str(doc_id)} >= {
+        ("document.transferred_from", str(editor.user_id)),
+        ("document.transferred_to", str(next_editor.user_id)),
+    }

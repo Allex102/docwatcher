@@ -18,7 +18,7 @@ class AuthSession(Record, Base):
     tenant_id: Mapped[UUID]
     user_id: Mapped[UUID]
     refresh_digest: Mapped[str]
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
@@ -35,14 +35,14 @@ class Invitation(Record, Base):
     email: Mapped[str]
     role: Mapped[str]
     digest: Mapped[str] = mapped_column(unique=True)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class AuditEvent(Record, Base):
     __tablename__ = "audit_events"
     __table_args__ = (Index("ix_audit_events_tenant_time", "tenant_id", "created_at"),)
     tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id"))
-    actor_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
+    actor_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"))
     action: Mapped[str]
     target_id: Mapped[UUID | None]
     resource_id: Mapped[UUID | None]

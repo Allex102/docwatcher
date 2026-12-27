@@ -1075,3 +1075,41 @@ async def test_vector_chat_waits_for_document_writer(
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_background_deletion_retry(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from docwatcher.documents.deletion import recover_deletions
+
+    client, storage = scenario.client, scenario.storage
+    factory = scenario.app.state.session_factory
+    created = await client.post(path, files=files)
+    doc_id = UUID(created.raise_for_status().json()["document_id"])
+
+    async def due() -> None:
+        async with factory.begin() as session:
+            await session.execute(
+                update(Document)
+                .where(Document.id == doc_id)
+                .values(delete_retry_at=func.now() - timedelta(seconds=1))
+            )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "remove", fail)
+        assert (await client.delete(f"{path}/{doc_id}")).status_code == 503
+        await due()
+        assert await recover_deletions(factory, storage) == 0
+    assert await recover_deletions(factory, storage) == 0
+    assert len(scenario.object_keys()) == 1
+    await due()
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "bucket", f"other-{uuid4().hex}")
+        assert await recover_deletions(factory, storage) == 0
+    attempts = await asyncio.gather(
+        recover_deletions(factory, storage), recover_deletions(factory, storage)
+    )
+    assert sum(attempts) == 1
+    assert not scenario.object_keys()
+    async with factory() as db:
+        assert await db.get(Document, doc_id) is None

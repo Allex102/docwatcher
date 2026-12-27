@@ -41,7 +41,7 @@ from docwatcher.observability.queues import snapshot
 from docwatcher.rag.generation import Generator
 from docwatcher.schemas import Hit, Payload, Usage
 from docwatcher.schemas.auth import TokenPair
-from tests.integration.test_auth import PASSWORD, accept, headers, invite
+from tests.integration.jwt_api import PASSWORD, accept, headers, invite
 from tests.rag_samples import tool_call
 
 
@@ -618,6 +618,11 @@ async def test_shared_rag_and_history(
     listing = json.loads(corpus.model.plan.await_args.args[0][-1]["content"])
     assert listing == [{"document": 1, "filename": "policy.pdf", "version": 1}]
     assert (await api.get("chat/history", headers=auth)).json() == []
+    events = (await api.get("admin/audit?limit=100", headers=auth)).json()
+    download_event = next(e for e in events if e["action"] == "document.downloaded")
+    assert download_event["actor_id"] == str(viewer.user_id) and download_event[
+        "resource_id"
+    ] == str(policy)
 
     # The second source reaches the model without being cited. Removing access
     # to just this source must hide the whole turn before offset/limit.
@@ -699,6 +704,9 @@ async def test_shared_download_and_deletion(
     assert answer.raise_for_status().json()["sources"]
     with patch.object(DocumentStorage, "remove"):
         assert (await api.delete(doc, headers=auth)).status_code == 204
+    events = (await api.get("admin/audit?limit=100", headers=auth)).json()
+    assert [e["resource_id"] for e in events if e["action"] == "document.deleted"] == [str(policy)]
+    assert not any(e["action"] == "document.downloaded" for e in events)
     async with corpus.factory.begin() as db:
         assert (
             await db.scalar(select(DocumentGrant.id).where(DocumentGrant.document_id == policy))
@@ -731,3 +739,44 @@ async def test_queue_snapshot(corpus: Corpus) -> None:
             assert REGISTRY.get_sample_value("docwatcher_queue_pending", {"queue": label}) == 1
         await snapshot(db, str(uuid4()))
         assert REGISTRY.get_sample_value("docwatcher_queue_pending", {"queue": "outbox"}) == 0
+
+
+async def test_group_revoked_during_rerank_and_block_during_generation(
+    corpus: Corpus, sharing: tuple[TokenPair, TokenPair, UUID, UUID]
+) -> None:
+    owner, viewer, policy, _ = sharing
+    api, auth, reader = corpus.api, headers(owner), headers(viewer)
+    group = (await api.post("admin/groups", headers=auth, json={"name": "HR"})).json()["id"]
+    membership = f"admin/groups/{group}/members/{viewer.user_id}"
+    (await api.put(membership, headers=auth)).raise_for_status()
+    (await api.put(f"documents/{policy}/acl/group/{group}", headers=auth)).raise_for_status()
+
+    async def remove_member(query: str, results: list[Result]) -> list[Hit]:
+        (await api.delete(membership, headers=auth)).raise_for_status()
+        return [r.hit for r in results]
+
+    corpus.ranker.rank.side_effect = remove_member
+    result = await api.post(
+        "search", headers=reader, json={"query": "отпуск", "mode": "keyword", "rerank": True}
+    )
+    corpus.ranker.rank.assert_awaited_once()
+    assert result.raise_for_status().json() == []
+
+    async def block(*args: object) -> Generation:
+        response = await api.patch(
+            f"admin/members/{viewer.user_id}", headers=auth, json={"blocked": True}
+        )
+        response.raise_for_status()
+        return corpus.model.complete.return_value
+
+    (await api.put(membership, headers=auth)).raise_for_status()
+    corpus.model.complete.side_effect = block
+    result = await api.post(
+        "chat/completions", headers=reader, json={"question": "отпуск", "mode": "keyword"}
+    )
+    corpus.model.complete.assert_awaited_once()
+    assert result.status_code == 403 and "37" not in result.json()["detail"]
+    async with corpus.factory.begin() as db:
+        assert (
+            await db.scalar(select(ChatTurn.id).where(ChatTurn.owner_id == viewer.user_id)) is None
+        )

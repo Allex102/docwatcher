@@ -3,12 +3,12 @@ from uuid import UUID, uuid4
 from sqlalchemy import Select, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from docwatcher.auth.access import active_session, membership
+from docwatcher.auth.access import active_session, audit, membership
 from docwatcher.auth.acl import readable
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.exceptions import DocumentNotFound, IngestionConflict
-from docwatcher.models import ChatTurn, Document, DocumentVersion, IngestionEvent
+from docwatcher.models import ChatTurn, Document, DocumentVersion, IngestionEvent, Membership
 from docwatcher.models.documents import PendingUpload
 from docwatcher.models.indexing import enqueue, lock_key, suspend
 
@@ -18,6 +18,7 @@ class DocumentRepository:
         self.session = session
         self.tenant = tenant
         self.owner = owner
+        self.member: Membership | None = None
         self.owned = select(Document).where(
             Document.tenant_id == tenant, Document.owner_id == owner
         )
@@ -28,6 +29,11 @@ class DocumentRepository:
         member = await membership(self.session, self.tenant, self.owner, write=write)
         if session_id is not None:
             await active_session(self.session, member, session_id)
+            self.member = member
+
+    def audit_document(self, action: str, doc_id: UUID, version_id: UUID | None = None) -> None:
+        if self.member is not None:
+            audit(self.session, self.member, action, version_id, resource=doc_id)
 
     async def get(self, doc_id: UUID, *, lock: bool = False, deleting: bool = False) -> Document:
         query = self.owned.where(Document.id == doc_id)

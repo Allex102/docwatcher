@@ -4,8 +4,7 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack
 from statistics import mean
 from time import perf_counter
 from typing import Any
@@ -13,14 +12,12 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import delete
 
 from docwatcher.agents.enums import AgentVars
 from docwatcher.config import Settings
 from docwatcher.dto import Result
-from docwatcher.main import create_app
-from docwatcher.models import Membership, Tenant, User
 from docwatcher.schemas import Answer, Passage
+from tests.integration.jwt_api import accept, authenticated_api, headers, invite
 from tests.rag_quality import CASES, DOCUMENTS, evaluate, latency
 from tests.retrieval_quality import QUERIES, Scores, corpus, report, score_at_five
 
@@ -46,37 +43,6 @@ async def wait_indexed(api: httpx.AsyncClient, doc: UUID) -> None:
             if version["status"] == "indexed":
                 return
             await asyncio.sleep(0.5)
-
-
-@asynccontextmanager
-async def quality_api(config: Settings) -> AsyncIterator[tuple[httpx.AsyncClient, AsyncExitStack]]:
-    assert config.app_env == "testing"
-    app = create_app(config)
-    tenant, user = uuid4(), uuid4()
-    async with (
-        app.router.lifespan_context(app),
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://test/api/v1/",
-            headers={"X-Tenant-ID": str(tenant), "X-User-ID": str(user)},
-        ) as api,
-        AsyncExitStack() as cleanup,
-    ):
-        factory = app.state.session_factory
-        async with factory.begin() as session:
-            session.add(Tenant(id=tenant, name="RAG quality"))
-            session.add(User(id=user, email=f"{user}@example.org", password_hash="!"))
-            await session.flush()
-            session.add(Membership(tenant_id=tenant, user_id=user, role="owner"))
-
-        async def remove_account() -> None:
-            async with factory.begin() as session:
-                await session.execute(delete(Membership).where(Membership.tenant_id == tenant))
-                await session.execute(delete(User).where(User.id == user))
-                await session.execute(delete(Tenant).where(Tenant.id == tenant))
-
-        cleanup.push_async_callback(remove_account)
-        yield api, cleanup
 
 
 def capture_rag_events(caplog: pytest.LogCaptureFixture, cleanup: AsyncExitStack) -> None:
@@ -146,7 +112,7 @@ async def test_rag_quality(
     timings: list[int] = []
     failures = []
     scores: dict[str, list[bool]] = {}
-    async with quality_api(config) as (api, cleanup):
+    async with authenticated_api(config) as (api, cleanup, _):
         capture_rag_events(caplog, cleanup)
         for name in ("vacation.txt", "bonus.txt", "security.txt"):
             ids[name] = await upload(api, cleanup, name, DOCUMENTS[name].encode())
@@ -246,7 +212,7 @@ async def test_rag_quality(
 async def test_advanced_retrieval_quality(capsys: pytest.CaptureFixture[str]) -> None:
     """Compare four strategies over exactly the same versions. No LLM calls."""
     config = Settings()
-    async with quality_api(config) as (api, cleanup):
+    async with authenticated_api(config) as (api, cleanup, _):
         ids = {name: await upload(api, cleanup, name, data) for name, data in corpus().items()}
         for doc in ids.values():
             await wait_indexed(api, doc)
@@ -299,7 +265,7 @@ async def test_agent_multihop(caplog: pytest.LogCaptureFixture) -> None:
     """The project name only matches the first document. The second needs its order number."""
     project = "Проект «Орион» работает по приказу № 84721."
     policy = "Приказ № 84721. Срок хранения отчётов составляет 63 дня."
-    async with quality_api(Settings()) as (api, cleanup):
+    async with authenticated_api(Settings()) as (api, cleanup, _):
         first = await upload(api, cleanup, "project.txt", project.encode())
         second = await upload(api, cleanup, "policy.txt", policy.encode())
         await wait_indexed(api, first)
@@ -338,7 +304,7 @@ async def test_agent_version_comparison(caplog: pytest.LogCaptureFixture) -> Non
         1: "Срок хранения отчётов проекта Лазурь составляет 47 дней.",
         2: "Срок хранения отчётов проекта Лазурь составляет 68 дней.",
     }
-    async with quality_api(Settings()) as (api, cleanup):
+    async with authenticated_api(Settings()) as (api, cleanup, _):
         name = "retention.txt"
         doc = await upload(api, cleanup, name, versions[1].encode())
         await wait_indexed(api, doc)
@@ -380,3 +346,64 @@ async def test_agent_version_comparison(caplog: pytest.LogCaptureFixture) -> Non
                 for line in answer.answer.splitlines()
             ), answer
         assert (await api.get("/chat/history?limit=1")).json()[0]["response"] == response.json()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize(
+    "live_rag",
+    [
+        pytest.param(
+            False,
+            id="storage",
+            marks=pytest.mark.skipif(os.getenv("RUN_STORAGE_TESTS") != "1", reason="Requires S3"),
+        ),
+        pytest.param(
+            True,
+            id="llm",
+            marks=pytest.mark.skipif(
+                os.getenv("RUN_LLM_TESTS") != "1", reason="Requires the complete RAG stack"
+            ),
+        ),
+    ],
+)
+async def test_jwt_rag_access(live_rag: bool) -> None:
+    async with authenticated_api(Settings()) as (api, cleanup, owner):
+        viewer = await accept(api, await invite(api, owner, f"{uuid4()}@example.org", "viewer"))
+        reader = headers(viewer)
+        content = DOCUMENTS["vacation.txt"].encode()
+        doc = await upload(api, cleanup, "vacation.txt", content)
+        if live_rag:
+            await wait_indexed(api, doc)
+        grant = f"documents/{doc}/acl/user/{viewer.user_id}"
+        download = f"documents/{doc}/versions/1/download"
+        question = CASES[0].question
+
+        async def ask() -> Answer:
+            result = await api.post("chat/completions", headers=reader, json={"question": question})
+            return Answer.model_validate(result.raise_for_status().json())
+
+        async def denied() -> None:
+            assert (await api.get(download, headers=reader)).status_code == 404
+            search = await api.post("search", headers=reader, json={"query": question})
+            assert search.raise_for_status().json() == []
+            refusal = await ask()
+            assert (
+                refusal.insufficient_context and not refusal.sources and "37" not in refusal.answer
+            )
+
+        await denied()
+        (await api.put(grant)).raise_for_status()
+        assert (await api.get(download, headers=reader)).content == content
+        if not live_rag:
+            (await api.delete(grant)).raise_for_status()
+            await denied()
+            return
+        answer = await ask()
+        assert "37" in answer.answer and {s.document_id for s in answer.sources} == {doc}
+        history = (await api.get("chat/history", headers=reader)).raise_for_status().json()
+        assert history[0]["response"] == answer.model_dump(mode="json")
+        (await api.delete(grant)).raise_for_status()
+        await denied()
+        remaining = (await api.get("chat/history", headers=reader)).raise_for_status().json()
+        assert len(remaining) == 2 and all(r["response"]["insufficient_context"] for r in remaining)
+        assert all(r["id"] != history[0]["id"] for r in remaining)

@@ -80,7 +80,8 @@ test-rag-quality:
 	docker compose exec -T backend alembic current --check-heads
 	docker compose exec -T -e APP_ENV=testing -e RUN_LLM_TESTS=1 \
 		$(if $(QUALITY_MIN_SCORE),-e RAG_MIN_SCORE="$(QUALITY_MIN_SCORE)") \
-		backend pytest -p no:cacheprovider -q tests/integration/test_rag_quality.py::test_rag_quality
+		backend pytest -p no:cacheprovider -q tests/integration/test_rag_quality.py::test_rag_quality \
+			'tests/integration/test_rag_quality.py::test_jwt_rag_access[llm]'
 
 test-reranker:
 	docker compose --profile advanced up --wait reranker
