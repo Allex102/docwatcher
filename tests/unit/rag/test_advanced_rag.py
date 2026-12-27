@@ -16,7 +16,7 @@ from docwatcher.rag.query import keyword_queries, preprocess, rewrite_keywords
 from docwatcher.rag.reranking import TEIReranker
 from docwatcher.rag.retrieval import Retriever
 from docwatcher.schemas import Filters, Question, Search
-from tests.rag_samples import passage, result
+from tests.support.rag_samples import passage, result
 
 
 def test_api_contract() -> None:
@@ -272,7 +272,7 @@ def test_duration_uses_only_unambiguous_qualifier_from_cited_text() -> None:
 async def test_override_payload_never_reaches_generation(extractive: bool) -> None:
     from docwatcher.llm.provider import Generation
     from docwatcher.rag.generation import Generator
-    from tests.rag_quality import DOCUMENTS
+    from tests.support.rag_quality import DOCUMENTS
 
     content = DOCUMENTS["injection.txt"]
     quote = content.splitlines()[1]
@@ -365,7 +365,7 @@ async def test_conflict_review_can_exclude_whole_unrelated_documents(with_detail
     """Replay the four retrieved documents from the agentic quality run."""
     from docwatcher.llm.provider import Generation
     from docwatcher.rag.generation import Generator
-    from tests.rag_quality import CASES, DOCUMENTS, evaluate
+    from tests.support.rag_quality import CASES, DOCUMENTS, evaluate
 
     case = next(c for c in CASES if c.name == "conflict")
     names = ["conflict.txt", "vacation.txt", "injection.txt", "bonus.txt"]
@@ -434,7 +434,7 @@ async def test_conflict_review_preserves_distinct_evidence(
 
 
 def test_quality_latency_inclusive_percentiles() -> None:
-    from tests.rag_quality import latency
+    from tests.support.rag_quality import latency
 
     assert latency([100, 0, 20]) == "mean=40  P50=20  P95=92"
     assert latency([35]) == "mean=35  P50=35  P95=35"

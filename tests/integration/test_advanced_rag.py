@@ -41,8 +41,8 @@ from docwatcher.observability.queues import snapshot
 from docwatcher.rag.generation import Generator
 from docwatcher.schemas import Hit, Payload, Usage
 from docwatcher.schemas.auth import TokenPair
-from tests.integration.jwt_api import PASSWORD, accept, headers, invite
-from tests.rag_samples import tool_call
+from tests.support.jwt_api import PASSWORD, accept, headers, invite
+from tests.support.rag_samples import tool_call
 
 
 def planned(name: str, **args: object) -> Plan:

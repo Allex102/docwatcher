@@ -15,7 +15,7 @@ from docwatcher.rag.context import fit_context, uncovered
 from docwatcher.rag.generation import Generator
 from docwatcher.rag.prompts import messages
 from docwatcher.schemas import Passage, Question, Search
-from tests.rag_samples import passage, result
+from tests.support.rag_samples import passage, result
 
 
 @pytest.mark.parametrize(
@@ -403,7 +403,7 @@ def test_prompt_groups_chunks_without_disclosing_document_ids() -> None:
 
 def test_quality_checks_detect_wrong_units_and_swapped_citations() -> None:
     from docwatcher.schemas import Answer, Citation
-    from tests.rag_quality import CASES, DOCUMENTS, evaluate
+    from tests.support.rag_quality import CASES, DOCUMENTS, evaluate
 
     case = next(c for c in CASES if c.name == "multi")
     hits = [
@@ -422,7 +422,7 @@ def test_quality_checks_detect_wrong_units_and_swapped_citations() -> None:
 
 @pytest.mark.parametrize("name", ["multi", "conflict"])
 def test_quality_requires_only_requested_facts_in_either_order(name: str) -> None:
-    from tests.rag_quality import CASES, DOCUMENTS, evaluate
+    from tests.support.rag_quality import CASES, DOCUMENTS, evaluate
 
     case = next(c for c in CASES if c.name == name)
     hits = [

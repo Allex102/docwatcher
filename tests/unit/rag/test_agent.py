@@ -18,7 +18,7 @@ from docwatcher.llm.planner import Plan, ToolCall
 from docwatcher.rag.generation import Generator
 from docwatcher.rag.service import RAGService
 from docwatcher.schemas import Question, Search, Usage
-from tests.rag_samples import result, tool_call
+from tests.support.rag_samples import result, tool_call
 
 
 def service_with(*calls: ToolCall | None) -> Mock:

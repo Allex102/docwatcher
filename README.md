@@ -131,7 +131,7 @@ make monitoring
 make test-monitoring
 ```
 
-Если доступны модели и Vulkan, вместо первой команды можно выполнить `make build-all`. Для проверки авторизации, прав и очередей запустите `make test-auth`. Команда `make test-monitoring` проверяет лимиты, локальный приёмник OTLP, доступность Grafana, сбор метрик с backend, worker и publisher, свежесть данных об очередях и правила Prometheus. Для отдельных проверок без профиля мониторинга выполните `docker compose exec -T backend pytest -q tests/test_observability.py`.
+Если доступны модели и Vulkan, вместо первой команды можно выполнить `make build-all`. Для проверки авторизации, прав и очередей запустите `make test-auth`. Команда `make test-monitoring` проверяет лимиты, локальный приёмник OTLP, доступность Grafana, сбор метрик с backend, worker и publisher, свежесть данных об очередях и правила Prometheus. Для отдельных проверок без профиля мониторинга выполните `docker compose exec -T backend pytest -q tests/unit/core/test_observability.py`.
 
 | Сервис | Адрес по умолчанию | Что проверить |
 |---|---|---|
@@ -1046,9 +1046,10 @@ enterprise-rag-platform/
 │   ├── workers/
 │   └── main.py
 ├── tests/
-│   ├── unit/
-│   ├── integration/
-│   └── e2e/
+│   ├── unit/          # api, core, documents, models, pipeline, rag
+│   ├── integration/   # PostgreSQL, S3, авторизация, мониторинг и reranker
+│   ├── e2e/           # Kafka, векторный поиск и качество RAG
+│   └── support/       # JWT-клиент, тестовые данные и расчёт метрик
 ├── alembic/
 ├── Dockerfile.dev
 ├── entrypoint.sh

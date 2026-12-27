@@ -17,7 +17,7 @@ from docwatcher.ingestion.maintenance import prune_expired
 from docwatcher.main import create_app
 from docwatcher.models import AuthSession, Document, Invitation, User
 from docwatcher.schemas.auth import TokenPair
-from tests.integration.jwt_api import PASSWORD, accept, authenticated_api, headers, invite, register
+from tests.support.jwt_api import PASSWORD, accept, authenticated_api, headers, invite, register
 
 pytestmark = [
     pytest.mark.postgres,

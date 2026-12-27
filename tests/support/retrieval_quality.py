@@ -10,7 +10,7 @@ from statistics import mean
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
-from tests.rag_quality import DOCUMENTS
+from tests.support.rag_quality import DOCUMENTS
 
 
 @dataclass(frozen=True)

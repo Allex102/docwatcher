@@ -17,9 +17,9 @@ from docwatcher.agents.enums import AgentVars
 from docwatcher.config import Settings
 from docwatcher.dto import Result
 from docwatcher.schemas import Answer, Passage
-from tests.integration.jwt_api import accept, authenticated_api, headers, invite
-from tests.rag_quality import CASES, DOCUMENTS, evaluate, latency
-from tests.retrieval_quality import QUERIES, Scores, corpus, report, score_at_five
+from tests.support.jwt_api import accept, authenticated_api, headers, invite
+from tests.support.rag_quality import CASES, DOCUMENTS, evaluate, latency
+from tests.support.retrieval_quality import QUERIES, Scores, corpus, report, score_at_five
 
 
 async def upload(api: httpx.AsyncClient, cleanup: AsyncExitStack, name: str, data: bytes) -> UUID:

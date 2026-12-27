@@ -32,19 +32,19 @@ monitoring:
 
 test-monitoring:
 	docker compose exec -T -e APP_ENV=testing -e LANGFUSE_ENABLED=false -e RUN_MONITORING_TESTS=1 \
-		backend pytest -p no:cacheprovider tests/test_observability.py tests/integration/test_monitoring.py
+		backend pytest -p no:cacheprovider tests/unit/core/test_observability.py tests/integration/test_monitoring.py
 	docker compose exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
 
 test-auth:
 	docker compose exec -T backend alembic current --check-heads
 	docker compose exec -T -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 backend pytest -p no:cacheprovider \
-		tests/test_auth.py tests/integration/test_auth.py tests/integration/test_advanced_rag.py
+		tests/unit/api/test_auth.py tests/integration/test_auth.py tests/integration/test_advanced_rag.py
 
 test-integration:
 	docker compose exec -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 -e RUN_STORAGE_TESTS=1 backend pytest -p no:cacheprovider -m postgres
 
 test-ingestion:
-	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_KAFKA_TESTS=1 backend pytest -p no:cacheprovider tests/integration/test_kafka.py
+	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_KAFKA_TESTS=1 backend pytest -p no:cacheprovider tests/e2e/test_kafka.py
 
 vectors:
 	docker compose --profile vectors up --build --wait
@@ -70,18 +70,18 @@ all: build-all
 
 test-vectors:
 	docker compose exec backend alembic current --check-heads
-	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_STORAGE_TESTS=1 backend pytest -p no:cacheprovider tests/integration -k test_vector
+	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_STORAGE_TESTS=1 backend pytest -p no:cacheprovider tests/integration tests/e2e/test_vectors.py -k test_vector
 
 test-rag:
 	docker compose exec backend alembic current --check-heads
-	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_LLM_TESTS=1 backend pytest -p no:cacheprovider tests/integration/test_vectors.py
+	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_LLM_TESTS=1 backend pytest -p no:cacheprovider tests/e2e/test_vectors.py
 
 test-rag-quality:
 	docker compose exec -T backend alembic current --check-heads
 	docker compose exec -T -e APP_ENV=testing -e RUN_LLM_TESTS=1 \
 		$(if $(QUALITY_MIN_SCORE),-e RAG_MIN_SCORE="$(QUALITY_MIN_SCORE)") \
-		backend pytest -p no:cacheprovider -q tests/integration/test_rag_quality.py::test_rag_quality \
-			'tests/integration/test_rag_quality.py::test_jwt_rag_access[llm]'
+		backend pytest -p no:cacheprovider -q tests/e2e/test_rag_quality.py::test_rag_quality \
+			'tests/e2e/test_rag_quality.py::test_jwt_rag_access[llm]'
 
 test-reranker:
 	docker compose --profile advanced up --wait reranker
@@ -93,26 +93,26 @@ test-retrieval-quality:
 	docker compose exec -T backend alembic current --check-heads
 	docker compose exec -T -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_RERANK_TESTS=1 \
 		$(if $(QUALITY_MIN_SCORE),-e RAG_MIN_SCORE="$(QUALITY_MIN_SCORE)") \
-		backend pytest -p no:cacheprovider -q tests/integration/test_rag_quality.py::test_advanced_retrieval_quality
+		backend pytest -p no:cacheprovider -q tests/e2e/test_rag_quality.py::test_advanced_retrieval_quality
 
 test-agent:
 	docker compose exec -T backend alembic current --check-heads
 	docker compose exec -T -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 \
 		-e RUN_LLM_TESTS=1 -e RUN_RERANK_TESTS=1 -e RUN_AGENT_TESTS=1 \
 		$(if $(QUALITY_MIN_SCORE),-e RAG_MIN_SCORE="$(QUALITY_MIN_SCORE)") \
-		backend pytest -p no:cacheprovider -q tests/test_agent.py tests/test_advanced_rag.py tests/integration/test_advanced_rag.py \
-			tests/integration/test_rag_quality.py::test_agent_multihop \
-			tests/integration/test_rag_quality.py::test_agent_version_comparison \
-			'tests/integration/test_rag_quality.py::test_rag_quality[advanced]' \
-			'tests/integration/test_rag_quality.py::test_rag_quality[agentic]'
+		backend pytest -p no:cacheprovider -q tests/unit/rag/test_agent.py tests/unit/rag/test_advanced_rag.py tests/integration/test_advanced_rag.py \
+			tests/e2e/test_rag_quality.py::test_agent_multihop \
+			tests/e2e/test_rag_quality.py::test_agent_version_comparison \
+			'tests/e2e/test_rag_quality.py::test_rag_quality[advanced]' \
+			'tests/e2e/test_rag_quality.py::test_rag_quality[agentic]'
 
 test-advanced:
 	docker compose exec -T backend alembic current --check-heads
 	docker compose exec -T -e APP_ENV=testing -e RUN_POSTGRES_TESTS=1 \
 		-e RUN_VECTOR_TESTS=1 -e RUN_LLM_TESTS=1 -e RUN_RERANK_TESTS=1 \
 		$(if $(QUALITY_MIN_SCORE),-e RAG_MIN_SCORE="$(QUALITY_MIN_SCORE)") \
-		backend pytest -p no:cacheprovider -q tests/test_advanced_rag.py tests/test_context_boundaries.py \
-			tests/test_retrieval_quality.py tests/integration -k "advanced or context_boundaries or retrieval_quality"
+		backend pytest -p no:cacheprovider -q tests/unit/rag/test_advanced_rag.py tests/unit/rag/test_context_boundaries.py \
+			tests/unit/rag/test_retrieval_quality.py tests/integration tests/e2e/test_rag_quality.py -k "advanced or context_boundaries or retrieval_quality"
 
 lint:
 	docker compose exec backend ruff check src tests alembic/env.py

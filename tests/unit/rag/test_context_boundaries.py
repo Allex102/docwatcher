@@ -11,7 +11,7 @@ from docwatcher.llm.provider import Generation
 from docwatcher.rag.context import fit_context
 from docwatcher.rag.generation import Generator
 from docwatcher.schemas import Passage
-from tests.rag_samples import passage
+from tests.support.rag_samples import passage
 
 
 def chunks(text: str, size: int, overlap: int) -> list[Passage]:

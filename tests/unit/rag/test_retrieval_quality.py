@@ -5,7 +5,7 @@ import pytest
 
 from docwatcher.documents.validation import inspect_file
 from docwatcher.ingestion.text import extract
-from tests.retrieval_quality import QUERIES, Scores, corpus, score_at_five
+from tests.support.retrieval_quality import QUERIES, Scores, corpus, score_at_five
 
 
 def test_retrieval_corpus_has_valid_documents_and_page_labels() -> None:
