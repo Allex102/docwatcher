@@ -8,14 +8,15 @@ from pydantic import ValidationError
 
 from docwatcher import __version__
 from docwatcher.config import Settings
+from docwatcher.dto.search import Filters, Question, Search
 from docwatcher.exceptions import SearchUnavailable
+from docwatcher.infrastructure.qdrant import Qdrant
+from docwatcher.infrastructure.tei import TEIReranker
 from docwatcher.main import create_app
 from docwatcher.rag.citations import validate_answer
 from docwatcher.rag.fusion import reciprocal_rank_fusion
 from docwatcher.rag.query import keyword_queries, preprocess, rewrite_keywords
-from docwatcher.rag.reranking import TEIReranker
 from docwatcher.rag.retrieval import Retriever
-from docwatcher.schemas import Filters, Question, Search
 from tests.support.rag_samples import passage, result
 
 
@@ -97,7 +98,7 @@ async def test_page_range_reaches_qdrant() -> None:
     async with httpx.AsyncClient(
         base_url="http://test", transport=httpx.MockTransport(request)
     ) as client:
-        retriever = Retriever(provider, Mock(client=client, path="/collections/test"), 1)
+        retriever = Retriever(provider, Qdrant(client, "test"), 1)
         timings: dict[str, float] = {}
         filters = Search(query="hello", page_from=2, page_to=4, format="pdf")
         assert (
@@ -205,7 +206,8 @@ async def test_hybrid_branches_run_concurrently_and_release_connections(
     import logging
     from contextlib import asynccontextmanager
 
-    from docwatcher.rag.service import RAGService
+    from docwatcher.rag.service import RetrievalService
+    from docwatcher.rag.use_cases import RAGUseCases
 
     vector_started, sql_started = asyncio.Event(), asyncio.Event()
     item = result("private document")
@@ -241,8 +243,8 @@ async def test_hybrid_branches_run_concurrently_and_release_connections(
         assert active == 0
         return [item.hit]
 
-    service = RAGService(Mock(), Mock(search=vector), Mock(), Mock(rank=rank))
-    monkeypatch.setattr(service, "transaction", transaction)
+    service = RAGUseCases(RetrievalService(Mock(), Mock(search=vector), Mock(rank=rank)), Mock())
+    monkeypatch.setattr(service.retrieval, "transaction", transaction)
     with caplog.at_level(logging.INFO, logger="docwatcher.requests.rag"):
         async with asyncio.timeout(2):
             await service.search(Search(query="private question", mode="hybrid", rerank=True))

@@ -10,10 +10,11 @@ from sqlalchemy.pool import NullPool
 
 from docwatcher.config import Settings
 from docwatcher.database import database_url
+from docwatcher.indexing.embeddings import Embeddings
+from docwatcher.infrastructure.qdrant import Qdrant
+from docwatcher.infrastructure.tei import TEI
 from docwatcher.observability import metrics
 
-from .embeddings import TEI, Embeddings
-from .qdrant import Qdrant
 from .reconcile import reconcile
 from .worker import run_once
 

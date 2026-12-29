@@ -19,9 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from docwatcher.auth.security import hash_password
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
-from docwatcher.documents.storage import DocumentStorage
 from docwatcher.dto import Result
+from docwatcher.dto.search import Hit, Payload
 from docwatcher.exceptions import SearchUnavailable
+from docwatcher.infrastructure.s3 import S3Storage
+from docwatcher.llm.contracts import Usage
 from docwatcher.llm.planner import Plan
 from docwatcher.llm.provider import Generation
 from docwatcher.main import create_app
@@ -39,7 +41,6 @@ from docwatcher.models import (
 )
 from docwatcher.observability.queues import snapshot
 from docwatcher.rag.generation import Generator
-from docwatcher.schemas import Hit, Payload, Usage
 from docwatcher.schemas.auth import TokenPair
 from tests.support.jwt_api import PASSWORD, accept, headers, invite
 from tests.support.rag_samples import tool_call
@@ -496,7 +497,7 @@ async def test_agent_fallback_respects_tenant_even_for_same_owner(corpus: Corpus
     )
     headers = {"X-Tenant-ID": str(tenant)}
     args = {"agentic": True, "question": "отпуск", "mode": "keyword", "document_id": doc}
-    with patch("docwatcher.rag.service.logger.info") as log:
+    with patch("docwatcher.rag.use_cases.logger.info") as log:
         response = await corpus.api.post("chat/completions", headers=headers, json=args)
     assert response.raise_for_status().json()["reason"] == "no_results"
     assert json.loads(corpus.model.plan.await_args.args[0][-1]["content"]) == []
@@ -535,7 +536,7 @@ async def test_agent_multihop_follows_reference_and_logs_only_counts(corpus: Cor
     corpus.model.complete.return_value = Generation(
         json.dumps({"claims": claims, "has_conflict": False}), "stop", 100, 30
     )
-    with patch("docwatcher.rag.service.logger.info") as log:
+    with patch("docwatcher.rag.use_cases.logger.info") as log:
         response = await corpus.api.post(
             "chat/completions",
             json={
@@ -608,7 +609,7 @@ async def test_shared_rag_and_history(
         assert [p["document_id"] for p in resp.raise_for_status().json()] == [str(policy)]
     assert corpus.vector.search.await_args.args[2] == [corpus.hits[0].payload.run_id]
     download = f"documents/{policy}/versions/1/download"
-    with patch.object(DocumentStorage, "read", return_value=b"shared"):
+    with patch.object(S3Storage, "read", return_value=b"shared"):
         assert (await api.get(download, headers=reader)).content == b"shared"
     corpus.model.plan = AsyncMock(
         side_effect=[planned("list_documents"), planned("get_document_versions", document=1)]
@@ -692,7 +693,7 @@ async def test_shared_download_and_deletion(
         from_thread.run(revoke)
         return b"private content"
 
-    with patch.object(DocumentStorage, "read", side_effect=read) as storage:
+    with patch.object(S3Storage, "read", side_effect=read) as storage:
         response = await api.get(f"{doc}/versions/1/download", headers=reader)
         storage.assert_called_once()
         assert response.status_code == 404 and b"private content" not in response.content
@@ -702,7 +703,7 @@ async def test_shared_download_and_deletion(
         "chat/completions", headers=reader, json={"mode": "keyword", "question": "отпуск"}
     )
     assert answer.raise_for_status().json()["sources"]
-    with patch.object(DocumentStorage, "remove"):
+    with patch.object(S3Storage, "remove"):
         assert (await api.delete(doc, headers=auth)).status_code == 204
     events = (await api.get("admin/audit?limit=100", headers=auth)).json()
     assert [e["resource_id"] for e in events if e["action"] == "document.deleted"] == [str(policy)]

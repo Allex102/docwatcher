@@ -8,6 +8,7 @@ from starlette.exceptions import HTTPException
 
 from docwatcher.middleware.limits import RateLimited
 
+from .auth import Unauthorized
 from .base import AppError
 
 
@@ -33,6 +34,8 @@ def register_error_handlers(app: FastAPI) -> None:
         request.state.error_type = type(exc.__cause__ or exc).__name__
         public = type(exc)
         response = error_response(request, public.status_code, public.code, public.detail)
+        if isinstance(exc, Unauthorized):
+            response.headers["WWW-Authenticate"] = "Bearer"
         if isinstance(exc, RateLimited):
             response.headers["Retry-After"] = str(exc.retry_after)
         return response

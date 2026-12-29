@@ -4,6 +4,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, StringConstraints
 
+from docwatcher.access.dto import Recipient
+
 from .auth import Input
 
 
@@ -20,9 +22,6 @@ class GroupInfo(BaseModel):
     id: UUID
     name: str
     created_at: datetime
-
-
-Recipient = Literal["user", "group"]
 
 
 class GrantInfo(BaseModel):

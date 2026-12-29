@@ -1,8 +1,8 @@
 import json
 from enum import StrEnum
 
+from docwatcher.dto.search import Citation, Passage
 from docwatcher.llm.provider import Messages
-from docwatcher.schemas import Citation, Passage
 
 
 class Prompt(StrEnum):

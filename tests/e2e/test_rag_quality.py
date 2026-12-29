@@ -16,7 +16,7 @@ import pytest
 from docwatcher.agents.enums import AgentVars
 from docwatcher.config import Settings
 from docwatcher.dto import Result
-from docwatcher.schemas import Answer, Passage
+from docwatcher.schemas import Answer, Passage, rag_mappers
 from tests.support.jwt_api import accept, authenticated_api, headers, invite
 from tests.support.rag_quality import CASES, DOCUMENTS, evaluate, latency
 from tests.support.retrieval_quality import QUERIES, Scores, corpus, report, score_at_five
@@ -95,7 +95,7 @@ async def test_rag_quality(
 
         async def capture(tools: DocumentTools) -> list[Result]:
             results = await original(tools)
-            hits[:] = [r.passage for r in results]
+            hits[:] = [rag_mappers.passage(r.passage) for r in results]
             return results
 
         monkeypatch.setattr(DocumentTools, "evidence", capture)

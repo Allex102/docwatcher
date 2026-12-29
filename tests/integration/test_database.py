@@ -4,8 +4,8 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 
-from docwatcher.database import SessionDep
 from docwatcher.exceptions.base import AppError
+from docwatcher.infrastructure.unit_of_work import UnitOfWork
 from docwatcher.main import create_app
 from docwatcher.models import Tenant
 
@@ -28,27 +28,29 @@ async def test_request_transaction(failure: str | None, expected: str) -> None:
     rows_before_commit = None
 
     @app.post("/transaction")
-    async def transaction(session: SessionDep) -> None:
+    async def transaction() -> None:
         nonlocal rows_before_commit
-        # Exercise the migrated schema without reading or writing user data.
-        await session.execute(select(Tenant).limit(0))
-        result = await session.execute(text("SELECT pg_current_xact_id()::text"))
-        transactions.append(result.scalar_one())
-        # Issue a real write, isolated to this transaction even on success.
-        await session.execute(
-            text(
-                "CREATE TEMP TABLE tx_probe (n int UNIQUE DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP"
+        async with UnitOfWork(app.state.session_factory).transaction() as tx:
+            session = tx.tenants.db
+            # Exercise the migrated schema without reading or writing user data.
+            await session.execute(select(Tenant).limit(0))
+            result = await session.execute(text("SELECT pg_current_xact_id()::text"))
+            transactions.append(result.scalar_one())
+            # Issue a real write, isolated to this transaction even on success.
+            await session.execute(
+                text(
+                    "CREATE TEMP TABLE tx_probe (n int UNIQUE DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP"
+                )
             )
-        )
-        await session.execute(text("INSERT INTO tx_probe VALUES (1)"))
-        if failure == "app":
-            raise AppError("synthetic transaction error")
-        if failure == "unexpected":
-            raise RuntimeError("synthetic transaction error")
-        if failure == "commit":
-            # The duplicate is valid until the transaction exits.
             await session.execute(text("INSERT INTO tx_probe VALUES (1)"))
-            rows_before_commit = await session.scalar(text("SELECT count(*) FROM tx_probe"))
+            if failure == "app":
+                raise AppError("synthetic transaction error")
+            if failure == "unexpected":
+                raise RuntimeError("synthetic transaction error")
+            if failure == "commit":
+                # The duplicate is valid until the transaction exits.
+                await session.execute(text("INSERT INTO tx_probe VALUES (1)"))
+                rows_before_commit = await session.scalar(text("SELECT count(*) FROM tx_probe"))
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

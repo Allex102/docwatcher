@@ -1,11 +1,16 @@
 from collections.abc import AsyncIterator
+from itertools import batched
 from typing import Any
 from uuid import UUID
 
 import httpx
+from pydantic import TypeAdapter
 
+from docwatcher.dto.search import Filters, Hit
 from docwatcher.indexing.enums import EmbeddingVars
 from docwatcher.models import DocumentChunk, VectorJob
+
+hits = TypeAdapter(list[Hit])
 
 
 def match(field: str, value: str | UUID) -> dict[str, Any]:
@@ -130,3 +135,65 @@ class Qdrant:
     def _completed(response: httpx.Response) -> None:
         if response.raise_for_status().json()["result"]["status"] != "completed":
             raise ValueError("Qdrant write incomplete")
+
+    async def search(
+        self,
+        runs: list[UUID],
+        vector: list[float],
+        filters: Filters,
+        *,
+        tenant: UUID,
+        bucket: str,
+        model: str,
+        threshold: float,
+        limit: int,
+    ) -> list[Hit]:
+        conditions = [
+            match("tenant_id", tenant),
+            match("bucket", bucket),
+            match("model", model),
+        ]
+        if filters.document_id:
+            conditions.append(match("document_id", filters.document_id))
+        if filters.format:
+            conditions.append(match("metadata.format", filters.format))
+        page_range = {}
+        if filters.page_from:
+            page_range["gte"] = filters.page_from
+        if filters.page_to:
+            page_range["lte"] = filters.page_to
+        if page_range:
+            conditions.append({"key": "page_number", "range": page_range})
+        # Bound both the filter per search and the number of searches per round trip.
+        candidates: list[Hit] = []
+        for groups in batched(batched(runs, 256), 8):
+            searches = []
+            for group in groups:
+                allowed = {"key": "run_id", "match": {"any": [str(run) for run in group]}}
+                searches.append(
+                    {
+                        "query": vector,
+                        "filter": {"must": [*conditions, allowed]},
+                        "score_threshold": threshold,
+                        "limit": limit,
+                        "with_payload": ["run_id", "version_id", "content_hash"],
+                        "with_vector": False,
+                    }
+                )
+            response = await self.client.post(
+                f"{self.path}/points/query/batch",
+                json={"searches": searches},
+            )
+            batches = response.raise_for_status().json()["result"]
+            for group, result in zip(groups, batches, strict=True):
+                permitted = set(group)
+                candidates.extend(
+                    h
+                    for h in hits.validate_python(result["points"])
+                    if h.score_type == "cosine"
+                    and h.score >= threshold
+                    and h.payload.run_id in permitted
+                )
+            candidates.sort(key=lambda hit: hit.score, reverse=True)
+            del candidates[limit:]
+        return candidates

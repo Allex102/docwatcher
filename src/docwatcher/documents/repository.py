@@ -1,16 +1,16 @@
-from uuid import UUID, uuid4
+from datetime import timedelta
+from uuid import UUID
 
-from sqlalchemy import Select, delete, func, select
+from sqlalchemy import Select, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from docwatcher.auth.access import active_session, audit, membership
-from docwatcher.auth.acl import readable
+from docwatcher.access.predicates import readable
 from docwatcher.config import Settings
-from docwatcher.documents.enums import VersionStatus
-from docwatcher.exceptions import DocumentNotFound, IngestionConflict
-from docwatcher.models import ChatTurn, Document, DocumentVersion, IngestionEvent, Membership
+from docwatcher.exceptions import DocumentNotFound
+from docwatcher.infrastructure.repository import Repository
+from docwatcher.models import ChatTurn, Document, DocumentVersion, IngestionEvent
 from docwatcher.models.documents import PendingUpload
-from docwatcher.models.indexing import enqueue, lock_key, suspend
+from docwatcher.models.indexing import enqueue, lock_key, retire, suspend
 
 
 class DocumentRepository:
@@ -18,22 +18,9 @@ class DocumentRepository:
         self.session = session
         self.tenant = tenant
         self.owner = owner
-        self.member: Membership | None = None
         self.owned = select(Document).where(
             Document.tenant_id == tenant, Document.owner_id == owner
         )
-
-    async def check_membership(
-        self, session_id: UUID | None = None, *, write: bool = False
-    ) -> None:
-        member = await membership(self.session, self.tenant, self.owner, write=write)
-        if session_id is not None:
-            await active_session(self.session, member, session_id)
-            self.member = member
-
-    def audit_document(self, action: str, doc_id: UUID, version_id: UUID | None = None) -> None:
-        if self.member is not None:
-            audit(self.session, self.member, action, version_id, resource=doc_id)
 
     async def get(self, doc_id: UUID, *, lock: bool = False, deleting: bool = False) -> Document:
         query = self.owned.where(Document.id == doc_id)
@@ -111,58 +98,98 @@ class DocumentRepository:
             )
         )
 
-    async def purge(self, doc: Document) -> None:
-        await self.session.execute(
-            delete(DocumentVersion).where(
-                DocumentVersion.tenant_id == self.tenant, DocumentVersion.document_id == doc.id
+    async def event(self, version_id: UUID) -> IngestionEvent | None:
+        return await self.session.get(IngestionEvent, version_id)
+
+    async def remove_event(self, event: IngestionEvent) -> None:
+        await self.session.delete(event)
+        await self.session.flush()
+
+    async def suspend(self, version_id: UUID) -> None:
+        await suspend(self.session, version_id)
+
+    async def enqueue(self, version: DocumentVersion, bucket: str, settings: Settings) -> None:
+        await enqueue(self.session, version, bucket, settings)
+
+    async def try_lock(self, version_id: UUID) -> bool:
+        return bool(
+            await self.session.scalar(select(func.pg_try_advisory_xact_lock(lock_key(version_id))))
+        )
+
+    async def retire_versions(self, doc: Document, delay: timedelta) -> list[str]:
+        doc.delete_retry_at = func.now() + delay
+        versions = await self.versions(doc)
+        for version in versions:
+            await retire(self.session, version.id)
+        return [v.object_key for v in versions]
+
+
+class CleanupRepository(Repository):
+    async def claim_upload(self, bucket: str, key: str) -> bool:
+        # Competes with finish_upload's DELETE. If it committed, the object is already in use.
+        claimed = await self.db.scalar(
+            update(PendingUpload)
+            .where(PendingUpload.bucket == bucket, PendingUpload.object_key == key)
+            .values(cleaning=True)
+            .returning(PendingUpload.object_key)
+        )
+        return claimed is not None
+
+    async def forget_upload(self, bucket: str, key: str) -> None:
+        await self.db.execute(
+            delete(PendingUpload).where(
+                PendingUpload.bucket == bucket,
+                PendingUpload.object_key == key,
+                PendingUpload.cleaning.is_(True),
             )
         )
-        await self.session.delete(doc)
 
-    async def reprocess(self, doc_id: UUID, number: int, bucket: str) -> DocumentVersion:
-        """Serialize requests on the document, including versions with no outbox row."""
-        doc = await self.get(doc_id, lock=True)
-        version = await self.version(doc, number)
-        if version.status not in {
-            VersionStatus.CHUNKED,
-            VersionStatus.INDEXED,
-            VersionStatus.FAILED,
-            VersionStatus.UPLOADED,
-        }:
-            raise IngestionConflict
-        event = await self.session.get(IngestionEvent, version.id)
-        if event is not None:
-            if not event.dead or event.published_at is None or event.bucket != bucket:
-                raise IngestionConflict
-            await self.session.delete(event)
-            await self.session.flush()
-        await suspend(self.session, version.id)
-        version.status = VersionStatus.PENDING
-        version.error_code = None
-        await self.save(IngestionEvent(version_id=version.id, bucket=bucket, run_id=uuid4()))
-        return version
+    async def stale_uploads(self, bucket: str, age: timedelta) -> list[str]:
+        return list(
+            await self.db.scalars(
+                select(PendingUpload.object_key).where(
+                    PendingUpload.bucket == bucket, PendingUpload.created_at < func.now() - age
+                )
+            )
+        )
 
-    async def reindex(self, doc_id: UUID, bucket: str, settings: Settings) -> int:
-        doc = await self.get(doc_id, lock=True)
-        versions = [v for v in await self.versions(doc) if v.chunk_count]
-        if not versions:
-            raise IngestionConflict
-        for version in versions:
-            if version.status in {VersionStatus.CHUNKED, VersionStatus.INDEXED}:
-                continue
-            if version.status == VersionStatus.FAILED and version.error_code in {
-                "indexing_failed",
-                "indexing_configuration",
-            }:
-                continue
-            # A crashed worker may have left EMBEDDING in a retired collection.
-            if version.status == VersionStatus.EMBEDDING and await self.session.scalar(
-                select(func.pg_try_advisory_xact_lock(lock_key(version.id)))
-            ):
-                continue
-            raise IngestionConflict
-        for version in versions:
-            version.status = VersionStatus.CHUNKED
-            version.error_code = None
-            await enqueue(self.session, version, bucket, settings)
-        return len(versions)
+    async def claim_deletion(self, bucket: str, delay: timedelta) -> tuple[UUID, list[str]] | None:
+        doc = await self.db.scalar(
+            select(Document)
+            .where(
+                Document.deleting.is_(True),
+                Document.delete_bucket == bucket,
+                Document.delete_retry_at <= func.now(),
+            )
+            .order_by(Document.delete_retry_at, Document.id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if doc is None:
+            return None
+        doc.delete_retry_at = func.now() + delay
+        keys = await self.db.scalars(
+            select(DocumentVersion.object_key)
+            .where(
+                DocumentVersion.tenant_id == doc.tenant_id, DocumentVersion.document_id == doc.id
+            )
+            .order_by(DocumentVersion.version.desc())
+        )
+        return doc.id, list(keys)
+
+    async def purge(self, bucket: str, doc_id: UUID) -> None:
+        doc = await self.db.scalar(
+            select(Document)
+            .where(
+                Document.id == doc_id, Document.deleting.is_(True), Document.delete_bucket == bucket
+            )
+            .with_for_update()
+        )
+        if doc is not None:
+            await self.db.execute(
+                delete(DocumentVersion).where(
+                    DocumentVersion.tenant_id == doc.tenant_id,
+                    DocumentVersion.document_id == doc.id,
+                )
+            )
+            await self.db.delete(doc)

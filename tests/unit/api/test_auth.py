@@ -3,12 +3,12 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import HTTPException
 from pydantic import SecretStr, ValidationError
 
 from docwatcher.auth.access import can_manage
 from docwatcher.auth.security import decode, issue_tokens
 from docwatcher.config import Settings
+from docwatcher.exceptions.auth import Unauthorized
 from docwatcher.main import create_app
 from docwatcher.models import AuthSession
 
@@ -35,7 +35,7 @@ def test_token_scope_and_expiry() -> None:
         ("malformed", settings),
         ("x" * 2049, settings),
     ]:
-        with pytest.raises(HTTPException) as error:
+        with pytest.raises(Unauthorized) as error:
             decode(token, "access", config)
         assert error.value.status_code == 401
 

@@ -1,8 +1,8 @@
 import re
 
 from docwatcher.dto.rag import Neighbors
+from docwatcher.dto.search import Passage
 from docwatcher.llm.provider import LanguageModel
-from docwatcher.schemas import Passage
 
 from .citations import whole_fact_bounds
 from .prompts import messages

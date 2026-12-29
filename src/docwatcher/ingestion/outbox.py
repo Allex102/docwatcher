@@ -10,8 +10,8 @@ from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docwatcher.documents.enums import VersionStatus
+from docwatcher.ingestion.message import Message
 from docwatcher.models import Document, DocumentVersion, IngestionEvent
-from docwatcher.schemas import Message
 
 Factory = async_sessionmaker[AsyncSession]
 PUBLISH_LEASE = timedelta(seconds=60)

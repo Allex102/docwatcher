@@ -4,8 +4,8 @@ import json
 from uuid import uuid4
 
 from docwatcher.dto import Result
+from docwatcher.dto.search import Hit, Passage, Payload
 from docwatcher.llm.planner import Function, ToolCall
-from docwatcher.schemas import Hit, Passage, Payload
 
 
 def passage(content: str = "Отпуск длится 28 дней.") -> Passage:
@@ -18,7 +18,6 @@ def passage(content: str = "Отпуск длится 28 дней.") -> Passage:
         chunk_index=0,
         start_offset=0,
         end_offset=len(content),
-        download_url="/download",
         score=0.93,
         content=content,
     )

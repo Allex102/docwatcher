@@ -11,16 +11,15 @@ from starlette.types import StatelessLifespan
 
 from docwatcher.config import Settings
 from docwatcher.database import database_url
-from docwatcher.documents.storage import DocumentStorage
-from docwatcher.indexing.embeddings import TEI
-from docwatcher.indexing.qdrant import Qdrant
-from docwatcher.llm.llama_cpp import LlamaCpp
+from docwatcher.infrastructure.llama_cpp import LlamaCpp
+from docwatcher.infrastructure.qdrant import Qdrant
+from docwatcher.infrastructure.s3 import S3Storage
+from docwatcher.infrastructure.tei import TEI, TEIReranker
 from docwatcher.middleware.limits import RateLimits
 from docwatcher.middleware.request_logging import configure_logging
 from docwatcher.observability import metrics
 from docwatcher.observability.tracing import langfuse
 from docwatcher.rag.generation import Generator
-from docwatcher.rag.reranking import TEIReranker
 from docwatcher.rag.retrieval import Retriever
 
 
@@ -40,7 +39,7 @@ def create_lifespan(settings: Settings | None = None) -> StatelessLifespan[FastA
             stack.push_async_callback(engine.dispose)
             factory = async_sessionmaker(engine, expire_on_commit=False)
 
-            storage = DocumentStorage(config.s3) if config.s3 else None
+            storage = S3Storage(config.s3) if config.s3 else None
             if storage:
                 stack.callback(storage.close)
 

@@ -12,12 +12,12 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from docwatcher.documents.enums import VersionStatus
+from docwatcher.indexing.embeddings import Embeddings, ModelMismatch
+from docwatcher.infrastructure.qdrant import Qdrant
+from docwatcher.infrastructure.tei import TEI
 from docwatcher.models import Document, DocumentChunk, DocumentVersion, VectorCollection, VectorJob
 from docwatcher.models.indexing import lock_key, retire
 from docwatcher.observability import metrics
-
-from .embeddings import TEI, Embeddings, ModelMismatch
-from .qdrant import Qdrant
 
 logger = logging.getLogger(__name__)
 

@@ -14,12 +14,12 @@ from pydantic import AnyHttpUrl, SecretStr, ValidationError
 
 from docwatcher.config import Settings
 from docwatcher.dependencies import get_rag_service
-from docwatcher.llm.llama_cpp import LlamaCpp
+from docwatcher.dto.search import Answer, Question
+from docwatcher.infrastructure.llama_cpp import LlamaCpp
 from docwatcher.main import create_app
 from docwatcher.middleware.limits import Bucket, RateLimited
 from docwatcher.rag.citations import abstain
 from docwatcher.rag.timing import measure
-from docwatcher.schemas import Answer, Question
 
 
 def test_token_bucket_refill_capacity_and_expiry() -> None:

@@ -5,7 +5,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from docwatcher.schemas import Usage
+from docwatcher.llm.contracts import Usage
 
 type ToolMessages = list[dict[str, object]]
 type ToolSchemas = list[dict[str, object]]

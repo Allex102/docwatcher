@@ -7,14 +7,14 @@ import pytest
 from pydantic import ValidationError
 
 from docwatcher.config import Settings
+from docwatcher.dto.search import Passage, Question, Search
 from docwatcher.exceptions import LLMUnavailable
-from docwatcher.llm.llama_cpp import LlamaCpp
+from docwatcher.infrastructure.llama_cpp import LlamaCpp
 from docwatcher.main import create_app
 from docwatcher.rag.citations import validate_answer
 from docwatcher.rag.context import fit_context, uncovered
 from docwatcher.rag.generation import Generator
 from docwatcher.rag.prompts import messages
-from docwatcher.schemas import Passage, Question, Search
 from tests.support.rag_samples import passage, result
 
 
@@ -228,9 +228,7 @@ async def test_context_skips_large_middle_chunk() -> None:
 
 
 async def test_batch_search_restricts_runs_and_keeps_best_results() -> None:
-    from docwatcher.indexing.embeddings import TEI
-    from docwatcher.indexing.qdrant import Qdrant
-    from docwatcher.rag.retrieval import Retriever
+    from docwatcher.infrastructure.qdrant import Qdrant
 
     runs = [uuid4() for _ in range(2049)]
     sizes = []
@@ -257,8 +255,17 @@ async def test_batch_search_restricts_runs_and_keeps_best_results() -> None:
     async with httpx.AsyncClient(
         base_url="http://test", transport=httpx.MockTransport(respond)
     ) as client:
-        retriever = Retriever(TEI(client, "test", "v1"), Qdrant(client, "test"), 2)
-        results = await retriever._candidates(runs, [1.0], [], 0.75, 2)
+        store = Qdrant(client, "test")
+        results = await store.search(
+            runs,
+            [1.0],
+            Search(query="test"),
+            tenant=uuid4(),
+            bucket="test",
+            model="test@v1",
+            threshold=0.75,
+            limit=2,
+        )
         assert sizes == [8, 1]
         assert [hit.score for hit in results] == [0.95, 0.8]
         assert results[0].payload.run_id == runs[-1]
@@ -273,7 +280,8 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
 
     from docwatcher.llm.provider import Generation
     from docwatcher.rag.repository import RAGRepository
-    from docwatcher.rag.service import RAGService
+    from docwatcher.rag.service import RetrievalService
+    from docwatcher.rag.use_cases import RAGUseCases
 
     first, second = result("private excerpt"), result("omitted text")
     hits = [first.hit, second.hit]
@@ -294,16 +302,15 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
             )
         ),
     )
-    service = RAGService(
-        Mock(),
-        retriever,
+    service = RAGUseCases(
+        RetrievalService(Mock(), retriever),
         Generator(
             llm, Settings(_env_file="env.example", llm_context_size=4096, llm_max_tokens=512)
         ),
     )
     request = Question(question="private question")
     with (
-        patch.object(service, "transaction", return_value=nullcontext(repo)),
+        patch.object(service.retrieval, "transaction", return_value=nullcontext(repo)),
         caplog.at_level(logging.INFO, logger="docwatcher.requests.rag"),
     ):
         answer = await service.answer(request)
@@ -322,25 +329,33 @@ async def test_history_uses_only_sent_chunks_and_metrics_omit_content(
     assert "private" not in caplog.text and "omitted" not in caplog.text
 
 
-async def test_empty_search_saves_refusal_in_scoped_history() -> None:
+async def test_empty_search_saves_refusal_in_scoped_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from contextlib import nullcontext
     from datetime import UTC, datetime
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock, Mock
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from docwatcher.documents.service import DocumentService
-    from docwatcher.rag.service import RAGService
+    from docwatcher.auth.repository import UserRepository
+    from docwatcher.documents.service import DocumentAccess
+    from docwatcher.infrastructure.unit_of_work import UnitOfWork
+    from docwatcher.rag.service import RetrievalService
+    from docwatcher.rag.use_cases import RAGUseCases
 
     session = Mock(spec=AsyncSession)
-    session.scalar.return_value = Mock(role="owner", blocked=False)
     session.scalars.return_value = []
     factory = Mock()
     factory.begin.return_value = nullcontext(session)
     settings = Settings(_env_file="env.example")
-    docs = DocumentService(factory, None, uuid4(), uuid4(), settings)
+    docs = DocumentAccess(UnitOfWork(factory), uuid4(), uuid4(), settings)
+    monkeypatch.setattr(UserRepository, "is_fixture", AsyncMock(return_value=True))
+    session.scalar.return_value = Mock(
+        role="owner", blocked=False, tenant_id=docs.tenant, user_id=docs.owner
+    )
     retriever = Mock()
-    service = RAGService(docs, retriever, Generator(Mock(), settings))
+    service = RAGUseCases(RetrievalService(docs, retriever), Generator(Mock(), settings))
 
     request = Question(question="Any documents?")
     answer = await service.answer(request)
@@ -358,7 +373,7 @@ async def test_empty_search_saves_refusal_in_scoped_history() -> None:
 
 
 def test_conflicting_documents_require_distinct_verified_evidence() -> None:
-    from docwatcher.schemas import Answer
+    from docwatcher.dto.search import Answer
 
     first, second = passage("Отпуск длится 37 дней."), passage("Отпуск длится 45 дней.")
 
@@ -402,7 +417,7 @@ def test_prompt_groups_chunks_without_disclosing_document_ids() -> None:
 
 
 def test_quality_checks_detect_wrong_units_and_swapped_citations() -> None:
-    from docwatcher.schemas import Answer, Citation
+    from docwatcher.dto.search import Answer, Citation
     from tests.support.rag_quality import CASES, DOCUMENTS, evaluate
 
     case = next(c for c in CASES if c.name == "multi")

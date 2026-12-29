@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from docwatcher.config import Settings
-from docwatcher.rag.reranking import TEIReranker
+from docwatcher.infrastructure.tei import TEIReranker
 from tests.support.rag_samples import result
 
 

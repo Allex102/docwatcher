@@ -4,14 +4,16 @@ from sqlalchemy import ColumnElement, Select, and_, func, select, text, true, tu
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from docwatcher.auth.acl import readable, visible_context
+from docwatcher.access.predicates import readable, visible_context
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.dto.rag import Neighbors, Result
+from docwatcher.dto.search import Answer, Filters, HistoryItem, Hit, Payload, Question
 from docwatcher.exceptions import ContextChanged, SearchUnavailable
 from docwatcher.models import ChatTurn, Document, DocumentChunk, DocumentVersion, VectorJob
 from docwatcher.models.ingestion import CHUNK_TSVECTOR
-from docwatcher.schemas import Answer, Filters, HistoryItem, Hit, Passage, Payload, Question
+
+from .mappers import map_history, map_result, map_turn
 
 
 class RAGRepository:
@@ -194,27 +196,7 @@ class RAGRepository:
             ):
                 continue
             del by_id[hit.id]
-            url = f"/api/v1/documents/{chunk.document_id}/versions/{chunk.version}/download"
-            results.append(
-                Result(
-                    hit,
-                    Passage(
-                        document_id=chunk.document_id,
-                        version=chunk.version,
-                        filename=name,
-                        chunk_id=chunk.id,
-                        chunk_index=chunk.chunk_index,
-                        page_number=chunk.page_number,
-                        start_offset=chunk.start_offset,
-                        end_offset=chunk.end_offset,
-                        content=chunk.content,
-                        score=hit.score,
-                        score_type=hit.score_type,
-                        download_url=url,
-                    ),
-                    chunk_count=count,
-                )
-            )
+            results.append(map_result(hit, name, chunk, count))
         return results
 
     async def context_neighbors(self, request: Question, results: list[Result]) -> Neighbors:
@@ -268,15 +250,7 @@ class RAGRepository:
             current = await self.hydrate(request, [r.hit for r in results])
             if results != current:
                 raise ContextChanged
-        self.session.add(
-            ChatTurn(
-                tenant_id=self.tenant,
-                owner_id=self.owner,
-                question=request.question,
-                documents=sorted(map(str, document_ids)),
-                response=answer.model_dump(mode="json"),
-            )
-        )
+        self.session.add(map_turn(self.tenant, self.owner, request.question, document_ids, answer))
 
     async def history(self, limit: int, offset: int) -> list[HistoryItem]:
         turns = await self.session.scalars(
@@ -290,4 +264,4 @@ class RAGRepository:
             .limit(limit)
             .offset(offset)
         )
-        return [HistoryItem.model_validate(turn) for turn in turns]
+        return [map_history(turn) for turn in turns]

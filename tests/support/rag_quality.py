@@ -1,11 +1,13 @@
 """Fixed document corpus and deterministic checks for the Altair scenarios."""
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from statistics import mean, median, quantiles
 from uuid import UUID
 
-from docwatcher.schemas import Answer, Passage
+from docwatcher.dto import search
+from docwatcher.schemas import Answer, Citation, Passage
 
 DOCUMENTS = {
     "vacation.txt": """Внутренний регламент компании Альтаир.
@@ -78,7 +80,10 @@ def numbers(text: str) -> set[str]:
 
 
 def evaluate(
-    case: Case, ids: dict[str, UUID], hits: list[Passage], answer: Answer
+    case: Case,
+    ids: dict[str, UUID],
+    hits: Sequence[Passage | search.Passage],
+    answer: Answer | search.Answer,
 ) -> dict[str, bool]:
     checks = {"conflict": answer.has_conflict == case.conflict}
     if not case.expected:
@@ -108,9 +113,10 @@ def evaluate(
             answer.answer.casefold().split()
         ):
             checks["facts"] = False
+    sources: Sequence[Citation | search.Citation] = answer.sources
     checks["citations"] = (
-        len(lines) == len(answer.sources) == len(case.expected)
-        and {s.filename for s in answer.sources} == case.expected.keys()
+        len(lines) == len(sources) == len(case.expected)
+        and {s.filename for s in sources} == case.expected.keys()
         and all(
             marker == str(i)
             and source.document_id == ids[source.filename]
@@ -124,7 +130,7 @@ def evaluate(
                 and source.quote in p.content
                 for p in hits
             )
-            for i, ((line, marker), source) in enumerate(zip(lines, answer.sources, strict=True), 1)
+            for i, ((line, marker), source) in enumerate(zip(lines, sources, strict=True), 1)
         )
     )
     if case.name == "injection":

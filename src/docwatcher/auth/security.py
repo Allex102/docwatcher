@@ -6,13 +6,13 @@ from uuid import UUID, uuid4
 from anyio import CapacityLimiter, to_thread
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
-from fastapi import HTTPException
 from jose import JWTError, jwt  # type: ignore[import-untyped]
 from pydantic import BaseModel, SecretStr
 
+from docwatcher.auth.dto import TokenPair
 from docwatcher.config import Settings
+from docwatcher.exceptions.auth import AuthUnavailable, Unauthorized
 from docwatcher.models import AuthSession
-from docwatcher.schemas.auth import TokenPair
 
 _hasher = PasswordHasher()
 _password_slots = CapacityLimiter(2)
@@ -43,13 +43,9 @@ def digest(value: str) -> str:
     return sha256(value.encode()).hexdigest()
 
 
-def unauthorized() -> HTTPException:
-    return HTTPException(401, headers={"WWW-Authenticate": "Bearer"})
-
-
 def signing_key(settings: Settings) -> str:
     if settings.jwt_secret_key is None:
-        raise HTTPException(503)
+        raise AuthUnavailable
     return settings.jwt_secret_key.get_secret_value()
 
 
@@ -65,7 +61,7 @@ class Claims(BaseModel):
 
 def decode(token: str, kind: Literal["access", "refresh"], settings: Settings) -> Claims:
     if len(token) > 2048:
-        raise unauthorized()
+        raise Unauthorized
     try:
         payload = jwt.decode(
             token,
@@ -77,9 +73,9 @@ def decode(token: str, kind: Literal["access", "refresh"], settings: Settings) -
         )
         claims = Claims.model_validate(payload)
     except (JWTError, ValueError, TypeError, OverflowError) as exc:
-        raise unauthorized() from exc
+        raise Unauthorized from exc
     if claims.kind != kind or not claims.iat <= datetime.now(UTC).timestamp() < claims.exp:
-        raise unauthorized()
+        raise Unauthorized
     return claims
 
 

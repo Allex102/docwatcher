@@ -12,8 +12,8 @@ from pydantic import SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from docwatcher.auth.repository import prune_expired
 from docwatcher.config import Settings
-from docwatcher.ingestion.maintenance import prune_expired
 from docwatcher.main import create_app
 from docwatcher.models import AuthSession, Document, Invitation, User
 from docwatcher.schemas.auth import TokenPair
@@ -77,21 +77,29 @@ async def test_rotation_and_revocation(client_db: tuple[httpx.AsyncClient, Facto
     assert (
         await api.post("auth/refresh", json={"refresh_token": owner.access_token})
     ).status_code == 401
-    assert (
-        await api.post("auth/login", json=credentials | {"password": PASSWORD + "!"})
-    ).status_code == 401
+    invalid = await api.post("auth/login", json=credentials | {"password": PASSWORD + "!"})
+    assert invalid.status_code == 401
+    assert invalid.headers["WWW-Authenticate"] == "Bearer"
+    assert invalid.json()["code"] == "http_error"
     events = (await api.get("admin/audit", headers=headers(owner))).json()
     failed = next(e for e in events if e["action"] == "login.failed")
     assert failed["actor_id"] is None and failed["target_id"] == str(owner.user_id)
     assert email not in str(failed) and PASSWORD not in str(failed)
     another = TokenPair.model_validate((await api.post("auth/login", json=credentials)).json())
-    assert len((await api.get("auth/sessions", headers=headers(owner))).json()) == 2
+    sessions = (await api.get("auth/sessions", headers=headers(owner))).raise_for_status().json()
+    assert len(sessions) == 2
+    assert all(set(session) == {"id", "created_at", "expires_at"} for session in sessions)
 
     original = {"refresh_token": owner.refresh_token}
     rotated = TokenPair.model_validate((await api.post("auth/refresh", json=original)).json())
     assert rotated.refresh_token != owner.refresh_token
     assert (await api.get("chat/history", headers=headers(rotated))).json() == []
-    assert (await api.post("auth/refresh", json=original)).status_code == 401
+    replay = await api.post("auth/refresh", json=original)
+    assert replay.status_code == 401
+    assert replay.headers["WWW-Authenticate"] == "Bearer"
+    assert replay.json()["code"] == "invalid_refresh"
+    audit = (await api.get("admin/audit", headers=headers(another))).raise_for_status().json()
+    assert sum(e["action"] == "session.replay" for e in audit) == 1
     assert (
         await api.post("auth/refresh", json={"refresh_token": rotated.refresh_token})
     ).status_code == 401

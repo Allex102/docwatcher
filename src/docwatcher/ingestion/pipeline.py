@@ -14,12 +14,12 @@ from docwatcher.documents.enums import VersionStatus
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.exceptions import ExtractionError, StorageUnavailable
 from docwatcher.ingestion.enums import RetryPolicy
+from docwatcher.ingestion.message import Message
 from docwatcher.ingestion.outbox import Factory, lock_job
 from docwatcher.ingestion.parser import parse
 from docwatcher.models import DocumentChunk
 from docwatcher.models.indexing import enqueue
 from docwatcher.observability import metrics
-from docwatcher.schemas import Message
 
 logger = logging.getLogger("docwatcher.ingestion")
 

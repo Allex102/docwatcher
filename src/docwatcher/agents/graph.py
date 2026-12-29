@@ -9,18 +9,19 @@ from langsmith import tracing_context
 from pydantic import BaseModel, ValidationError
 
 from docwatcher.dto import Result
+from docwatcher.dto.search import Question
 from docwatcher.exceptions import LLMUnavailable
 from docwatcher.llm.planner import ToolCall, ToolMessages, ToolPlanner
 from docwatcher.rag.prompts import Prompt
 from docwatcher.rag.timing import measure
-from docwatcher.schemas import Question
 
 from .enums import AgentVars, StopReason
 from .metrics import AgentRun
 from .tools import DocumentTools
 
 if TYPE_CHECKING:
-    from docwatcher.rag.service import RAGService
+    from docwatcher.rag.generation import Generator
+    from docwatcher.rag.service import RetrievalService
 
 
 class State(TypedDict):
@@ -37,7 +38,11 @@ def _data(value: object) -> str:
 
 
 async def retrieve(
-    service: "RAGService", request: Question, timings: dict[str, float], run: AgentRun
+    service: "RetrievalService",
+    generator: "Generator",
+    request: Question,
+    timings: dict[str, float],
+    run: AgentRun,
 ) -> list[Result]:
     tools = DocumentTools(service, request, timings)
     registry = tools.registry()
@@ -56,10 +61,10 @@ async def retrieve(
         if tools.needs_fallback and len(run.calls) == AgentVars.MAX_CALLS - 1:
             run.stop_reason = StopReason.RESERVED_SEARCH
             return {"pending": None}
-        model = service.generator.model
+        model = generator.model
         if not isinstance(model, ToolPlanner):
             raise LLMUnavailable
-        async with service.generator.slot:
+        async with generator.slot:
             with measure(timings, f"plan_{len(run.calls) + 1}_ms"):
                 decision = await model.plan(state["messages"], schemas)
         if decision is None:
@@ -110,8 +115,7 @@ async def retrieve(
     # No persistence or LangSmith payload tracing. Verify membership before sending
     # even the first question to the planner, without holding SQL open.
     with tracing_context(enabled=False):
-        async with service.transaction():
-            pass
+        await service.check_access()
         if request.compare_versions:
             # Explicit comparison never falls back to latest-version search.
             await invoke("compare_versions", {})

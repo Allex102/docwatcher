@@ -4,8 +4,9 @@ import math
 import httpx
 import pytest
 
-from docwatcher.indexing.embeddings import TEI, Embeddings, normalize
-from docwatcher.indexing.qdrant import Qdrant
+from docwatcher.indexing.embeddings import Embeddings, normalize
+from docwatcher.infrastructure.qdrant import Qdrant
+from docwatcher.infrastructure.tei import TEI
 
 
 async def test_batch_cache_prefix_and_revision() -> None:

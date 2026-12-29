@@ -6,9 +6,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from docwatcher.documents.enums import VersionStatus
+from docwatcher.infrastructure.qdrant import Qdrant, match
 from docwatcher.models import DocumentVersion, VectorCollection, VectorJob
-
-from .qdrant import Qdrant, match
 
 
 async def reconcile(engine: AsyncEngine, bucket: str, store: Qdrant) -> tuple[int, int]:

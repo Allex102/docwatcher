@@ -3,7 +3,8 @@
 import re
 from unicodedata import normalize
 
-from docwatcher.schemas import Answer, Citation, Completion, Passage, RefusalReason
+from docwatcher.dto.search import Answer, Citation, Passage, RefusalReason
+from docwatcher.llm.contracts import Completion
 
 # Prefer dates to decimal numbers. Keep the unit attached to its value so
 # exchanging two amounts or percentages doesn't validate just the digits.

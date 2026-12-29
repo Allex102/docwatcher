@@ -6,11 +6,11 @@ import pytest
 
 from docwatcher.config import Settings
 from docwatcher.dto import Page
+from docwatcher.dto.search import Passage
 from docwatcher.ingestion.text import split_pages
 from docwatcher.llm.provider import Generation
 from docwatcher.rag.context import fit_context
 from docwatcher.rag.generation import Generator
-from docwatcher.schemas import Passage
 from tests.support.rag_samples import passage
 
 

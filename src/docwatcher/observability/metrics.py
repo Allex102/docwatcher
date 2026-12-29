@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
 
 from docwatcher.config import Settings
+from docwatcher.dto.search import Answer, Question
 
 SECONDS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 40, 60, 120, 300)
 
@@ -30,6 +31,13 @@ queue_updated = Gauge("docwatcher_queue_last_update_seconds", "Last successful q
 exports = Counter(
     "docwatcher_trace_exports", "Langfuse spans delivered to the exporter", ["result"]
 )
+
+
+def observe_answer(request: Question, answer: Answer) -> None:
+    outcome = "conflict" if answer.has_conflict else "answered"
+    if answer.insufficient_context:
+        outcome = "refused"
+    answers.labels(request.mode, str(request.agentic).lower(), outcome).inc()
 
 
 def observe_request(route: str | None, method: str, status: int, elapsed: float) -> None:

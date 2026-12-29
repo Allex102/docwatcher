@@ -6,15 +6,15 @@ from uuid import UUID
 from langchain_core.tools import StructuredTool
 
 from docwatcher.dto import Result
+from docwatcher.dto.search import Question
 from docwatcher.exceptions import ContextChanged, LLMUnavailable
 from docwatcher.rag.context import trim_edges
 from docwatcher.rag.query import comparison_query, preprocess
-from docwatcher.schemas import Question
 
 from .schemas import DocumentArgs, Empty, RelatedArgs, SearchArgs
 
 if TYPE_CHECKING:
-    from docwatcher.rag.service import RAGService
+    from docwatcher.rag.service import RetrievalService
 
 type Observation = list[dict[str, object]]
 
@@ -22,7 +22,7 @@ type Observation = list[dict[str, object]]
 class DocumentTools:
     """References exist only for this request. The model never supplies database IDs."""
 
-    def __init__(self, service: "RAGService", request: Question, timings: dict[str, float]):
+    def __init__(self, service: "RetrievalService", request: Question, timings: dict[str, float]):
         self.service = service
         self.request = request
         self.timings = timings
@@ -72,8 +72,7 @@ class DocumentTools:
 
     async def _catalog(self, document: int | None = None, *, versions: bool = False) -> Observation:
         target = self._resolve(document) if document is not None else None
-        async with self.service.transaction() as repo:
-            rows = await repo.catalog(self.request, target, versions=versions)
+        rows = await self.service.catalog(self.request, target, versions=versions)
         return [
             {
                 "document": self._reference(doc),
@@ -103,8 +102,7 @@ class DocumentTools:
             for p in (r.passage for r in batch)
         }
         if any(r.chunk_count > 1 for r in batch):
-            async with self.service.transaction() as repo:
-                neighbors.update(await repo.context_neighbors(self.request, batch))
+            neighbors.update(await self.service.context_neighbors(self.request, batch))
         for result in batch:
             p = trim_edges(result.passage, neighbors)
             if p is None or not p.content.strip():
@@ -151,8 +149,7 @@ class DocumentTools:
     async def get_related_chunks(self, chunk: int) -> Observation:
         if chunk > len(self.chunks):
             raise LLMUnavailable
-        async with self.service.transaction() as repo:
-            related = await repo.related(self.request, self.chunks[chunk - 1])
+        related = await self.service.related(self.request, self.chunks[chunk - 1])
         return await self._record(related)
 
     async def compare_versions(self) -> Observation:
@@ -188,8 +185,7 @@ class DocumentTools:
                 if result is not None:
                     unique.setdefault(result.hit.id, result)
         selected = list(unique.values())[: self.request.top_k]
-        async with self.service.transaction() as repo:
-            current = await repo.hydrate(self.request, [r.hit for r in selected])
+        current = await self.service.hydrate(self.request, [r.hit for r in selected])
         if current != selected:
             raise ContextChanged
         return current

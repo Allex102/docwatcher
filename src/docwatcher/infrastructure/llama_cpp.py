@@ -6,11 +6,10 @@ import httpx
 
 from docwatcher.config import Settings
 from docwatcher.exceptions import LLMUnavailable
+from docwatcher.llm.contracts import Timings, Usage
+from docwatcher.llm.planner import Plan, ToolCall, ToolMessages, ToolSchemas
+from docwatcher.llm.provider import Generation, Messages
 from docwatcher.observability import tracing
-from docwatcher.schemas import Timings, Usage
-
-from .planner import Plan, ToolCall, ToolMessages, ToolSchemas
-from .provider import Generation, Messages
 
 
 class LlamaCpp:
