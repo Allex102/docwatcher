@@ -10,7 +10,7 @@ from docwatcher.config import Settings
 from docwatcher.exceptions import Forbidden
 from docwatcher.exceptions.auth import NotFound, Unauthorized
 from docwatcher.infrastructure.unit_of_work import Repositories, UnitOfWork
-from docwatcher.models import AuthSession, Membership, User
+from docwatcher.models import AuthSession, Membership, Tenant, User
 
 
 def can_manage(actor: str, role: str) -> bool:
@@ -57,6 +57,12 @@ class AccessService:
         if user is None:
             raise Unauthorized
         return Principal(member, session, user)
+
+    async def platform_member(self, claims: Claims) -> Membership:
+        current = await self.principal(claims)
+        if not current.user.is_superadmin:
+            raise Forbidden
+        return current.member
 
     def start_session(self, member: Membership, settings: Settings) -> TokenPair:
         session = AuthSession(
@@ -112,7 +118,17 @@ class Authorized:
 
     @asynccontextmanager
     async def platform(self) -> AsyncIterator[tuple[Repositories, Membership]]:
-        async with self.account() as (tx, current):
-            if not current.user.is_superadmin:
-                raise Forbidden
-            yield tx, current.member
+        async with self.uow.transaction() as tx:
+            yield tx, await AccessService(tx).platform_member(self.claims)
+
+    @asynccontextmanager
+    async def platform_change(
+        self, target: UUID
+    ) -> AsyncIterator[tuple[Repositories, Membership, Tenant]]:
+        async with self.uow.transaction() as tx:
+            tenant = await tx.tenants.lock_for_change(self.claims.tid, target, self.claims.sub)
+            # Recheck membership, session and privileges after any wait for tenant locks.
+            actor = await AccessService(tx).platform_member(self.claims)
+            if tenant is None:
+                raise NotFound
+            yield tx, actor, tenant

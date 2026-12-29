@@ -75,15 +75,19 @@ class Qdrant:
         response = await self.client.put(f"{self.path}/points?wait=true", json={"points": points})
         self._completed(response)
 
+    async def _missing_collection(self, response: httpx.Response) -> bool:
+        # A proxy can return 404 for a broken route even if the collection is intact.
+        if response.status_code != 404:
+            return False
+        info = await self.client.get(f"{self.path}/exists")
+        return info.raise_for_status().json()["result"]["exists"] is False
+
     async def delete(self, filters: dict[str, Any]) -> None:
         response = await self.client.post(
             f"{self.path}/points/delete?wait=true", json={"filter": filters}
         )
-        if response.status_code == 404:
-            # An absent collection is already empty. A broken route is not confirmation.
-            info = await self.client.get(f"{self.path}/exists")
-            if info.raise_for_status().json()["result"]["exists"] is False:
-                return
+        if await self._missing_collection(response):
+            return
         self._completed(response)
 
     async def cleanup(self, job: VectorJob, *, only_run: bool = False) -> None:
@@ -106,9 +110,12 @@ class Qdrant:
                 "filter": {"must": [match("version_id", version_id), match("run_id", run_id)]},
             },
         )
-        if response.status_code == 404:
+        if await self._missing_collection(response):
             return 0
-        return int(response.raise_for_status().json()["result"]["count"])
+        count = response.raise_for_status().json()["result"]["count"]
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid Qdrant point count")
+        return count
 
     async def pages(self, bucket: str) -> AsyncIterator[list[dict[str, Any]]]:
         offset = None
@@ -123,7 +130,7 @@ class Qdrant:
                     "with_payload": ["version_id", "run_id"],
                 },
             )
-            if response.status_code == 404:
+            if await self._missing_collection(response):
                 return
             result = response.raise_for_status().json()["result"]
             yield result["points"]

@@ -1,5 +1,6 @@
 import json
 import math
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -71,6 +72,55 @@ async def test_incompatible_collection_is_not_recreated() -> None:
     ) as client:
         with pytest.raises(ValueError, match="Incompatible"):
             await Qdrant(client, "test").ensure()
+
+
+@pytest.mark.parametrize("operation", ["count", "scroll", "delete"])
+@pytest.mark.parametrize("exists", [True, False, None], ids=["present", "missing", "unknown"])
+async def test_404_requires_confirmation_of_missing_collection(
+    operation: str, exists: bool | None
+) -> None:
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path.endswith("/exists"):
+            if exists is None:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"result": {"exists": exists}})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as client:
+        store = Qdrant(client, "test")
+
+        async def run() -> None:
+            if operation == "count":
+                assert await store.count(uuid4(), uuid4()) == 0
+            elif operation == "scroll":
+                assert [page async for page in store.pages("bucket")] == []
+            else:
+                await store.delete({"must": []})
+
+        if exists is False:
+            await run()
+        else:
+            with pytest.raises(httpx.HTTPStatusError) as error:
+                await run()
+            assert error.value.response.status_code == (503 if exists is None else 404)
+    assert requests == [f"/collections/test/points/{operation}", "/collections/test/exists"]
+
+
+@pytest.mark.parametrize("count", [False, -1, 2.5, "0"])
+async def test_invalid_point_count_is_not_treated_as_index_loss(count: object) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": {"count": count}})
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as client:
+        with pytest.raises(ValueError, match="point count"):
+            await Qdrant(client, "test").count(uuid4(), uuid4())
 
 
 async def test_cache_eviction_and_copy() -> None:

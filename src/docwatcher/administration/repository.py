@@ -84,8 +84,17 @@ class TenantRepository(Repository):
             await self.db.scalars(select(Tenant).order_by(Tenant.id).limit(limit).offset(offset))
         )
 
-    async def lock(self, tenant: UUID) -> Tenant | None:
-        return await self.db.get(Tenant, tenant, with_for_update=True)
+    async def lock_for_change(self, home: UUID, target: UUID, operator: UUID) -> Tenant | None:
+        # Acquire both rows in the same order for A -> B and B -> A. A self-rename
+        # takes a single write lock, never an upgrade from FOR SHARE.
+        eligible = select(User.id).where(User.id == operator, User.is_superadmin.is_(True))
+        rows = await self.db.scalars(
+            select(Tenant)
+            .where(Tenant.id.in_({home, target}), eligible.exists())
+            .order_by(Tenant.id)
+            .with_for_update()
+        )
+        return next((tenant for tenant in rows if tenant.id == target), None)
 
     async def documents(self, tenant: UUID, limit: int, offset: int) -> list[DocumentInfo]:
         rows = await self.db.execute(

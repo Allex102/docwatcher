@@ -134,12 +134,9 @@ class PlatformUseCases:
     async def change_tenant(
         self, tenant_id: UUID, name: str | None, suspended: bool | None
     ) -> TenantInfo:
-        async with self.access.platform() as (tx, actor):
+        async with self.access.platform_change(tenant_id) as (tx, actor, tenant):
             if tenant_id == actor.tenant_id and suspended:
                 raise Forbidden
-            tenant = await tx.tenants.lock(tenant_id)
-            if tenant is None:
-                raise NotFound
             if name is not None and name != tenant.name:
                 tenant.name = name
                 tx.audit.record(tenant_id, actor.user_id, "tenant.renamed", tenant_id)

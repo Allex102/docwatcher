@@ -9,14 +9,16 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from docwatcher.administration.repository import TenantRepository
 from docwatcher.auth.repository import prune_expired
 from docwatcher.auth.security import hash_password, verify_password
 from docwatcher.config import Settings
+from docwatcher.database import database_url
 from docwatcher.main import create_app
-from docwatcher.models import AuthSession, Document, Invitation, User
+from docwatcher.models import AuditEvent, AuthSession, Document, Invitation, Tenant, User
 from docwatcher.schemas.auth import TokenPair
 from tests.support.jwt_api import PASSWORD, accept, authenticated_api, headers, invite, register
 
@@ -54,6 +56,20 @@ async def client_db(
         )
         app.state.session_factory = factory
         yield api, factory
+
+
+@pytest.mark.parametrize("endpoint", ["documents", "chat/history", "admin/members"])
+async def test_pagination_boundaries(
+    client_db: tuple[httpx.AsyncClient, Factory], endpoint: str
+) -> None:
+    api, _ = client_db
+    owner = await register(api, f"{uuid4()}@example.org")
+    for offset in (-1, 2**63):
+        response = await api.get(endpoint, headers=headers(owner), params={"offset": offset})
+        assert response.status_code == 422
+        assert response.json()["code"] == "validation_error"
+    last = await api.get(endpoint, headers=headers(owner), params={"offset": 2**63 - 1})
+    assert last.raise_for_status().json() == []
 
 
 async def test_rotation_and_revocation(client_db: tuple[httpx.AsyncClient, Factory]) -> None:
@@ -388,6 +404,68 @@ async def test_groups_and_grants(client_db: tuple[httpx.AsyncClient, Factory]) -
     events = (await api.get("admin/audit?limit=100", headers=auth)).json()
     (grant,) = [e for e in events if e["action"] == "document.granted.user"]
     assert grant["target_id"] == str(editor.user_id) and grant["resource_id"] == str(doc_id)
+
+
+@pytest.mark.parametrize("cross_tenant", [False, True], ids=["self", "opposite-directions"])
+async def test_concurrent_tenant_renames(
+    monkeypatch: pytest.MonkeyPatch, cross_tenant: bool
+) -> None:
+    settings = Settings()
+    # Separate connections allow PostgreSQL to actually contend for the two rows.
+    async with (
+        authenticated_api(settings) as (first, _, a),
+        authenticated_api(settings) as (second, _, b),
+    ):
+        engine = create_async_engine(database_url(settings.db))
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    update(User)
+                    .where(User.id.in_([a.user_id, b.user_id]))
+                    .values(is_superadmin=True)
+                )
+            barrier = asyncio.Barrier(2)
+            lock = TenantRepository.lock_for_change
+
+            async def together(
+                repo: TenantRepository, home: UUID, target: UUID, operator: UUID
+            ) -> Tenant | None:
+                await barrier.wait()
+                return await lock(repo, home, target, operator)
+
+            monkeypatch.setattr(TenantRepository, "lock_for_change", together)
+            other = b.tenant_id if cross_tenant else a.tenant_id
+            async with asyncio.timeout(10):
+                responses = await asyncio.gather(
+                    first.patch(f"admin/tenants/{other}", json={"name": "First"}),
+                    (second if cross_tenant else first).patch(
+                        f"admin/tenants/{a.tenant_id}", json={"name": "Second"}
+                    ),
+                )
+            assert [r.raise_for_status().json()["name"] for r in responses] == ["First", "Second"]
+            async with engine.connect() as conn:
+                rows = await conn.execute(
+                    select(Tenant.id, Tenant.name).where(Tenant.id.in_([a.tenant_id, b.tenant_id]))
+                )
+                names = dict(rows.tuples().all())
+            if cross_tenant:
+                assert names == {a.tenant_id: "Second", b.tenant_id: "First"}
+            else:
+                assert names[a.tenant_id] in {"First", "Second"}
+                assert names[b.tenant_id] == "Company"
+        finally:
+            # Cross-tenant audit rows reference the other fixture's user. Remove
+            # these test events before either fixture deletes its account.
+            if cross_tenant:
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        delete(AuditEvent).where(
+                            AuditEvent.tenant_id.in_([a.tenant_id, b.tenant_id]),
+                            AuditEvent.actor_id.in_([a.user_id, b.user_id]),
+                            AuditEvent.action == "tenant.renamed",
+                        )
+                    )
+            await engine.dispose()
 
 
 async def test_platform_suspension(client_db: tuple[httpx.AsyncClient, Factory]) -> None:

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from docwatcher.config import Settings
 from docwatcher.documents.cleanup import DocumentCleanup
+from docwatcher.documents.enums import VersionStatus
 from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.service import DocumentAccess, DocumentSession, ProcessingService
 from docwatcher.documents.validation import inspect_file
@@ -764,6 +765,56 @@ async def test_reprocess_phase_two_version(scenario: Scenario) -> None:
             select(IngestionEvent).where(IngestionEvent.bucket == scenario.storage.bucket)
         )
         assert event.run_id is not None and not event.dead
+
+
+async def test_reconcile_requires_confirmed_collection_loss(scenario: Scenario) -> None:
+    import httpx
+
+    state, storage = scenario.app.state, scenario.storage
+    factory = state.session_factory
+    (await scenario.client.post(path, files=files)).raise_for_status()
+
+    async def consume(message: Message) -> None:
+        await process(factory, storage, state.settings, message)
+
+    assert await publish_batch(factory, storage.bucket, consume) == 1
+    async with factory.begin() as db:
+        job = (await db.scalars(select(VectorJob).where(VectorJob.bucket == storage.bucket))).one()
+        key, original = (job.version_id, job.collection), job.run_id
+        job.available_at = None
+        version = await db.get(DocumentVersion, job.version_id)
+        assert version and version.chunk_count > 0
+        version.status = VersionStatus.INDEXED
+
+    exists = True
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/points/scroll"):
+            return httpx.Response(200, json={"result": {"points": []}})
+        if request.url.path.endswith("/exists"):
+            return httpx.Response(200, json={"result": {"exists": exists}})
+        assert request.url.path.endswith("/points/count")
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as http:
+        store = Qdrant(http, key[1])
+        with pytest.raises(httpx.HTTPStatusError):
+            await reconcile(state.engine, storage.bucket, store)
+        async with factory() as db:
+            version = await db.get(DocumentVersion, key[0])
+            job = await db.get(VectorJob, key)
+            assert version and version.status == VersionStatus.INDEXED
+            assert job and job.run_id == original and job.available_at is None
+
+        exists = False
+        assert await reconcile(state.engine, storage.bucket, store) == (0, 1)
+        async with factory() as db:
+            version = await db.get(DocumentVersion, key[0])
+            job = await db.get(VectorJob, key)
+            assert version and version.status == VersionStatus.CHUNKED
+            assert job and job.run_id != original and job.available_at is not None
 
 
 async def test_vector_job_recovery_and_concurrent_delete(scenario: Scenario) -> None:

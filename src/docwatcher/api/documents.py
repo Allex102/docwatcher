@@ -2,7 +2,7 @@ from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, Path, Response, UploadFile
 
 from docwatcher.dependencies import get_document_service
 from docwatcher.documents.enums import ValidationSize
@@ -10,6 +10,8 @@ from docwatcher.documents.use_cases import DocumentUseCases
 from docwatcher.schemas import Details, Summary, Version
 from docwatcher.schemas.documents import ReindexResult
 from docwatcher.schemas.mappers import present, present_list
+
+from .pagination import Limit, Offset
 
 router = APIRouter(
     prefix="/api/v1/documents", tags=["documents"], max_body_size=ValidationSize.MAX_BODY_SIZE
@@ -46,11 +48,7 @@ async def add_version(document_id: UUID, file: UploadFile, service: Service) -> 
     summary="Получить список документов",
     description="Возвращает свои и доступные для чтения документы от новых к старым.",
 )
-async def documents(
-    service: Service,
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    offset: Annotated[int, Query(ge=0)] = 0,
-) -> list[Summary]:
+async def documents(service: Service, limit: Limit = 20, offset: Offset = 0) -> list[Summary]:
     return present_list(Summary, await service.list_documents(limit, offset))
 
 

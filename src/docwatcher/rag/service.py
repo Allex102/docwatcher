@@ -44,6 +44,9 @@ class RetrievalService:
             query = preprocess(query)
             terms = keyword_queries(query) if filters.mode != "semantic" else []
         limit = filters.top_k * 3
+        # Version comparisons filter unusable passages before interleaving and
+        # applying the final top_k. Keep the bounded candidate pool until then.
+        result_limit = limit if version is not None else filters.top_k
 
         async def lexical() -> list[Hit]:
             with measure(timings, "keyword_search_ms"):
@@ -84,7 +87,7 @@ class RetrievalService:
         results = await self.hydrate(filters, candidates)
 
         if not filters.rerank or not results:
-            return results[: filters.top_k]
+            return results[:result_limit]
         if self.reranker is None:
             raise SearchUnavailable
         # Cross-encoder sees only authorized text. Release the connection during inference
@@ -92,7 +95,7 @@ class RetrievalService:
         with measure(timings, "reranking_ms"):
             ranked = await self.reranker.rank(query, results[: min(limit, MAX_CANDIDATES)])
         current = await self.hydrate(filters, ranked)
-        return current[: filters.top_k]
+        return current[:result_limit]
 
     async def check_access(self, policy: Literal["search", "chat"]) -> None:
         # Charge a verified account once per request, never for individual tool calls.

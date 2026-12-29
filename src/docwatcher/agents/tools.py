@@ -6,7 +6,7 @@ from uuid import UUID
 from langchain_core.tools import StructuredTool
 
 from docwatcher.dto import Result
-from docwatcher.dto.search import Question
+from docwatcher.dto.search import Passage, Question
 from docwatcher.exceptions import ContextChanged, LLMUnavailable
 from docwatcher.rag.context import trim_edges
 from docwatcher.rag.query import comparison_query, preprocess
@@ -92,11 +92,10 @@ class DocumentTools:
     async def get_document_versions(self, document: int) -> Observation:
         return await self._catalog(document, versions=True)
 
-    async def _record(self, batch: list[Result]) -> Observation:
+    async def _usable(self, batch: list[Result]) -> list[tuple[Result, Passage]]:
         # Only usable text can occupy top_k or suppress the fallback. Preserve
         # original chunks for rehydration and exact boundary checks in generation.
-        usable: list[Result] = []
-        observations: Observation = []
+        usable: list[tuple[Result, Passage]] = []
         neighbors = {
             (p.document_id, p.version, p.page_number, p.chunk_index): (p.start_offset, p.content)
             for p in (r.passage for r in batch)
@@ -107,9 +106,16 @@ class DocumentTools:
             p = trim_edges(result.passage, neighbors)
             if p is None or not p.content.strip():
                 continue
-            usable.append(result)
-            if len(observations) >= 5:
-                continue
+            usable.append((result, p))
+        return usable
+
+    async def _record(self, batch: list[Result]) -> Observation:
+        usable = await self._usable(batch)
+        if not usable:
+            return []
+        self.batches.append([result for result, _ in usable])
+        observations: Observation = []
+        for result, p in usable[:5]:
             self.chunks.append(result)
             observations.append(
                 {
@@ -120,8 +126,6 @@ class DocumentTools:
                     "text": p.content[:200],
                 }
             )
-        if usable:
-            self.batches.append(usable)
         return observations
 
     async def _search(
@@ -157,11 +161,12 @@ class DocumentTools:
         query = comparison_query(self.request.question)
         for number in self.request.compare_versions:
             batch = await self._search(query, self.request, number)
-            batch = [r for r in batch if r.passage.version == number]
-            if not batch:
+            usable = await self._usable([r for r in batch if r.passage.version == number])
+            if not usable:
                 self.batches.clear()
                 return []
-            self.batches.append(batch)
+            # Interleaving now reserves one usable result from each version even at top_k=2.
+            self.batches.append([result for result, _ in usable])
         return []
 
     def contributing_calls(self, results: list[Result]) -> int:

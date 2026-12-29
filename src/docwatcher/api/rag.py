@@ -1,11 +1,13 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Request
 
 from docwatcher.dependencies import get_rag_service
 from docwatcher.observability import metrics, tracing
 from docwatcher.rag.use_cases import RAGUseCases
 from docwatcher.schemas import Answer, HistoryItem, Passage, Question, Search, rag_mappers
+
+from .pagination import Limit, Offset
 
 router = APIRouter(prefix="/api/v1", tags=["rag"], max_body_size=32768)
 
@@ -27,9 +29,5 @@ async def complete(request: Question, service: Service, http: Request) -> Answer
 
 
 @router.get("/chat/history", summary="Посмотреть свои вопросы и ответы")
-async def history(
-    service: Service,
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    offset: Annotated[int, Query(ge=0)] = 0,
-) -> list[HistoryItem]:
+async def history(service: Service, limit: Limit = 20, offset: Offset = 0) -> list[HistoryItem]:
     return [rag_mappers.history(item) for item in await service.history(limit, offset)]
