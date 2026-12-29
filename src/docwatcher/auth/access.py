@@ -22,7 +22,7 @@ def can_manage(actor: str, role: str) -> bool:
 @dataclass(frozen=True)
 class Principal:
     member: Membership
-    session: AuthSession
+    auth_session: AuthSession
     user: User
 
 

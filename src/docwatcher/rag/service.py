@@ -1,6 +1,7 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from typing import Literal
 from uuid import UUID
 
 from docwatcher.documents.service import DocumentAccess
@@ -23,10 +24,13 @@ class RetrievalService:
         docs: DocumentAccess,
         retriever: Retriever,
         reranker: Reranker | None = None,
+        *,
+        charge: Callable[[str], None] | None = None,
     ):
         self.docs = docs
         self.retriever = retriever
         self.reranker = reranker
+        self.charge = charge
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[RAGRepository]:
@@ -90,9 +94,12 @@ class RetrievalService:
         current = await self.hydrate(filters, ranked)
         return current[: filters.top_k]
 
-    async def check_access(self) -> None:
-        async with self.docs.transaction():
+    async def check_access(self, policy: Literal["search", "chat"]) -> None:
+        # Charge a verified account once per request, never for individual tool calls.
+        async with self.transaction():
             pass
+        if self.charge is not None:
+            self.charge(policy)
 
     async def catalog(
         self, request: Question, document: UUID | None, *, versions: bool

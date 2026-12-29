@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from docwatcher.infrastructure.repository import Repository
 from docwatcher.models import AuthSession, Invitation, Membership, User
 
-from .dto import SessionInfo
+from .dto import Credentials, PendingInvite, SessionInfo
 
 
 class UserRepository(Repository):
@@ -23,8 +23,12 @@ class UserRepository(Repository):
     async def get(self, user_id: UUID) -> User | None:
         return await self.db.get(User, user_id)
 
-    async def by_email(self, email: str) -> User | None:
-        return await self.db.scalar(select(User).where(User.email == email))
+    async def credentials(self, email: str, *, lock: bool = False) -> Credentials | None:
+        query = select(User.id, User.password_hash).where(User.email == email)
+        if lock:
+            query = query.with_for_update(read=True)
+        row = (await self.db.execute(query)).tuples().one_or_none()
+        return Credentials(*row) if row else None
 
     async def is_fixture(self, user_id: UUID) -> bool:
         return await self.db.scalar(select(User.password_hash).where(User.id == user_id)) == "!"
@@ -74,20 +78,19 @@ class InvitationRepository(Repository):
     def add(self, invitation: Invitation) -> None:
         self.db.add(invitation)
 
-    async def issuer(self, token_digest: str) -> tuple[UUID, UUID] | None:
-        row = (
-            await self.db.execute(
-                select(Invitation.tenant_id, Invitation.issuer_id).where(
-                    Invitation.digest == token_digest
-                )
-            )
-        ).one_or_none()
-        return (row.tenant_id, row.issuer_id) if row else None
-
-    async def lock(self, token_digest: str) -> Invitation | None:
-        return await self.db.scalar(
-            select(Invitation).where(Invitation.digest == token_digest).with_for_update()
-        )
+    async def by_digest(self, token_digest: str, *, lock: bool = False) -> PendingInvite | None:
+        query = select(
+            Invitation.id,
+            Invitation.tenant_id,
+            Invitation.issuer_id,
+            Invitation.email,
+            Invitation.role,
+            Invitation.expires_at,
+        ).where(Invitation.digest == token_digest)
+        if lock:
+            query = query.with_for_update()
+        row = (await self.db.execute(query)).tuples().one_or_none()
+        return PendingInvite(*row) if row else None
 
     async def pending(
         self, tenant: UUID, issuer: UUID | None, limit: int, offset: int

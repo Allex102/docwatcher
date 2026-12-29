@@ -6,8 +6,8 @@ from datetime import timedelta
 from uuid import UUID
 
 from anyio import to_thread
-from sqlalchemy.exc import SQLAlchemyError
 
+from docwatcher.database import DATABASE_ERRORS
 from docwatcher.exceptions import BucketNotFound, StorageUnavailable
 from docwatcher.infrastructure.unit_of_work import UnitOfWork
 
@@ -25,7 +25,7 @@ class DocumentCleanup:
         # A failed cleanup must preserve the original upload error.
         try:
             await self._discard_upload(storage, key)
-        except (SQLAlchemyError, StorageUnavailable, OSError):
+        except (*DATABASE_ERRORS, StorageUnavailable):
             logger.error("Document storage cleanup deferred")
 
     async def _discard_upload(self, storage: DocumentStorage, key: str) -> None:

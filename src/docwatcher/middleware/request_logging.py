@@ -46,6 +46,7 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
     request.state.request_id = request_id
     diagnostics: dict[str, object] = {}
     start = perf_counter()
+    request.state.started_at = start
     try:
         limits = getattr(request.app.state, "limits", None)
         if limits and request.scope["path"].startswith("/api/v1/"):

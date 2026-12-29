@@ -13,7 +13,7 @@ from docwatcher.models.documents import PendingUpload
 
 from .cleanup import RETRY_DELAY, DocumentCleanup
 from .mappers import details, summary, version_data
-from .service import DocumentAccess, ProcessingService
+from .service import DocumentAccess, ProcessingService, check_bucket
 
 
 @dataclass(frozen=True)
@@ -27,15 +27,19 @@ class DocumentUseCases:
     ) -> VersionData:
         target = doc_id or uuid4()
         key = f"{self.access.tenant}/{target}/{uuid4()}"
+        storage = self.storage
         async with self.access.transaction(write=True) as scope:
-            repo = scope.documents
-            storage = self.storage
             if not storage:
                 raise StorageUnavailable
             if doc_id is not None:
-                await repo.get(target)
-            info = await to_thread.run_sync(inspect_file, filename, stream)
-            await repo.save(PendingUpload(bucket=storage.bucket, object_key=key))
+                check_bucket(await scope.documents.get(target), storage.bucket)
+
+        # Inspect only authorized uploads, without holding a connection or membership locks.
+        info = await to_thread.run_sync(inspect_file, filename, stream)
+        async with self.access.transaction(write=True) as scope:
+            if doc_id is not None:
+                check_bucket(await scope.documents.get(target), storage.bucket)
+            await scope.documents.save(PendingUpload(bucket=storage.bucket, object_key=key))
 
         try:
             await to_thread.run_sync(storage.put, key, stream, info.size)
@@ -56,8 +60,7 @@ class DocumentUseCases:
                 else:
                     # Recheck access and deletion after PUT, then serialize version numbering.
                     doc = await repo.get(target, lock=True)
-                    if doc.delete_bucket not in (None, storage.bucket):
-                        raise StorageUnavailable
+                    check_bucket(doc, storage.bucket)
                     doc.delete_bucket = storage.bucket
                     number = await repo.next_version(doc)
                 version = DocumentVersion(
@@ -82,6 +85,7 @@ class DocumentUseCases:
             if not self.storage:
                 raise StorageUnavailable
             doc = await repo.readable_document(doc_id)
+            check_bucket(doc, self.storage.bucket)
             version = await repo.version(doc, number)
             filename, version_id = version.filename, version.id
             key, size, digest = version.object_key, version.size_bytes, version.content_hash
@@ -89,7 +93,7 @@ class DocumentUseCases:
         # Storage I/O runs outside the transaction. Access may have changed.
         async with self.access.transaction() as scope:
             repo = scope.documents
-            await repo.readable_document(doc_id)
+            check_bucket(await repo.readable_document(doc_id), self.storage.bucket)
             scope.audit("document.downloaded", doc_id, version_id)
         return filename, content
 

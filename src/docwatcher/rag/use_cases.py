@@ -21,8 +21,10 @@ logger = logging.getLogger("docwatcher.requests.rag")
 class RAGUseCases:
     retrieval: RetrievalService
     generator: Generator
+    request_started: float | None = None
 
     async def search(self, request: Search) -> list[Passage]:
+        await self.retrieval.check_access("search")
         timings: dict[str, float] = {}
         with measure(timings, "retrieval_ms"):
             results = await self.retrieval.retrieve(request.query, request, timings)
@@ -42,22 +44,26 @@ class RAGUseCases:
     async def answer(self, request: Question) -> Answer:
         run = AgentRun()
         if not request.agentic:
+            await self.retrieval.check_access("chat")
             return await self._answer(request, run)
-        # One deadline from membership check through planning, generation and
-        # history. The generator's own safety timeout cannot extend this one.
-        deadline = asyncio.timeout(self.generator.timeout)
-        try:
-            async with deadline:
-                return await self._answer(request, run)
-        except TimeoutError as exc:
-            if not deadline.expired():
-                raise
-            run.stop_reason = run.stop_reason or StopReason.TIMEOUT
-            logger.warning(json.dumps({"event": "rag_agent_timeout", **run.fields()}))
-            raise LLMUnavailable from exc
+        # Include HTTP setup and the first membership check in the same budget.
+        remaining: float = self.generator.timeout
+        if self.request_started is not None:
+            remaining -= perf_counter() - self.request_started
+        if remaining > 0:
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    return await self._answer(request, run)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+        run.stop_reason = run.stop_reason or StopReason.TIMEOUT
+        logger.warning(json.dumps({"event": "rag_agent_timeout", **run.fields()}))
+        raise LLMUnavailable
 
     async def _answer(self, request: Question, run: AgentRun) -> Answer:
-        started = perf_counter()
+        started = self.request_started if self.request_started is not None else perf_counter()
         timings: dict[str, float] = {}
         if request.agentic:
             from docwatcher.agents.graph import retrieve as agent_retrieve

@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docwatcher.auth.repository import prune_expired
+from docwatcher.auth.security import hash_password, verify_password
 from docwatcher.config import Settings
 from docwatcher.main import create_app
 from docwatcher.models import AuthSession, Document, Invitation, User
@@ -107,6 +108,66 @@ async def test_rotation_and_revocation(client_db: tuple[httpx.AsyncClient, Facto
         assert (await api.get(path, headers=headers(rotated))).status_code == 401
     assert (await api.post("auth/logout", headers=headers(another))).status_code == 204
     assert (await api.get("auth/me", headers=headers(another))).status_code == 401
+
+
+@pytest.mark.parametrize("operation", ["login", "accept-invite"])
+async def test_password_change_during_verification(
+    client_db: tuple[httpx.AsyncClient, Factory], monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    api, factory = client_db
+    email = f"{uuid4()}@example.org"
+    account = await register(api, email)
+    if operation == "login":
+        payload = {"tenant_id": str(account.tenant_id), "email": email}
+    else:
+        owner = await register(api, f"{uuid4()}@example.org")
+        payload = {"token": await invite(api, owner, email, "viewer")}
+
+    async def verify_and_change(password: SecretStr, stored: str | None) -> bool:
+        # The fixture wraps each application transaction in a savepoint.
+        assert not factory.kw["bind"].in_nested_transaction()
+        assert await verify_password(password, stored)
+        async with factory.begin() as db:
+            await db.execute(
+                update(User).where(User.id == account.user_id).values(password_hash="!")
+            )
+        return True
+
+    monkeypatch.setattr("docwatcher.auth.use_cases.verify_password", verify_and_change)
+    response = await api.post(f"auth/{operation}", json=payload | {"password": PASSWORD})
+    assert response.status_code == 401
+    async with factory() as db:
+        sessions = await db.scalars(
+            select(AuthSession).where(AuthSession.user_id == account.user_id)
+        )
+        assert len(sessions.all()) == 1
+        if operation == "accept-invite":
+            assert await db.scalar(select(Invitation).where(Invitation.email == email))
+
+
+async def test_invite_expires_during_password_hashing(
+    client_db: tuple[httpx.AsyncClient, Factory], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api, factory = client_db
+    owner = await register(api, f"{uuid4()}@example.org")
+    email = f"{uuid4()}@example.org"
+    token = await invite(api, owner, email, "viewer")
+
+    async def hash_and_expire(password: SecretStr) -> str:
+        assert not factory.kw["bind"].in_nested_transaction()
+        async with factory.begin() as db:
+            await db.execute(
+                update(Invitation)
+                .where(Invitation.email == email)
+                .values(expires_at=datetime(2000, 1, 1, tzinfo=UTC))
+            )
+        return await hash_password(password)
+
+    monkeypatch.setattr("docwatcher.auth.use_cases.hash_password", hash_and_expire)
+    response = await api.post("auth/accept-invite", json={"token": token, "password": PASSWORD})
+    assert response.status_code == 403
+    async with factory() as db:
+        assert await db.scalar(select(User).where(User.email == email)) is None
 
 
 async def test_tenant_admin(client_db: tuple[httpx.AsyncClient, Factory]) -> None:
@@ -387,6 +448,8 @@ async def test_user_quotas(client_db: tuple[httpx.AsyncClient, Factory]) -> None
         json={"tenant_id": str(owner.tenant_id), "email": address, "password": PASSWORD},
     )
     new_session = headers(TokenPair.model_validate(fresh.raise_for_status().json()))
+    agent = await api.post("chat/completions", headers=new_session, json=chat | {"agentic": True})
+    assert agent.status_code == 429
     for path, body in (("chat/completions", chat), ("search", query)):
         blocked = await api.post(path, headers=new_session, json=body)
         assert blocked.status_code == 429 and 0 < int(blocked.headers["retry-after"]) <= 60

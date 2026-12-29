@@ -5,12 +5,18 @@ from uuid import UUID, uuid4
 
 from docwatcher.auth.access import AccessService
 from docwatcher.config import Settings
-from docwatcher.exceptions import Forbidden, IngestionConflict
+from docwatcher.exceptions import Forbidden, IngestionConflict, StorageUnavailable
 from docwatcher.infrastructure.unit_of_work import Repositories, UnitOfWork
-from docwatcher.models import DocumentVersion, IngestionEvent, Membership
+from docwatcher.models import Document, DocumentVersion, IngestionEvent, Membership
 
 from .enums import VersionStatus
 from .repository import DocumentRepository
+
+
+def check_bucket(doc: Document, bucket: str) -> None:
+    # Documents predating bucket tracking have no recorded destination.
+    if doc.delete_bucket is not None and doc.delete_bucket != bucket:
+        raise StorageUnavailable
 
 
 @dataclass(frozen=True)
@@ -58,6 +64,7 @@ class ProcessingService:
     async def reprocess(self, doc_id: UUID, number: int) -> DocumentVersion:
         """Serialize requests on the document, including versions with no outbox row."""
         doc = await self.repo.get(doc_id, lock=True)
+        check_bucket(doc, self.bucket)
         version = await self.repo.version(doc, number)
         if version.status not in {
             VersionStatus.CHUNKED,
@@ -71,7 +78,7 @@ class ProcessingService:
             if not event.dead or event.published_at is None or event.bucket != self.bucket:
                 raise IngestionConflict
             await self.repo.remove_event(event)
-        await self.repo.suspend(version.id)
+        await self.repo.jobs.suspend(version.id)
         version.status = VersionStatus.PENDING
         version.error_code = None
         await self.repo.save(
@@ -81,6 +88,7 @@ class ProcessingService:
 
     async def reindex(self, doc_id: UUID) -> int:
         doc = await self.repo.get(doc_id, lock=True)
+        check_bucket(doc, self.bucket)
         versions = [v for v in await self.repo.versions(doc) if v.chunk_count]
         if not versions:
             raise IngestionConflict
@@ -93,11 +101,13 @@ class ProcessingService:
             }:
                 continue
             # A crashed worker may have left EMBEDDING in a retired collection.
-            if version.status == VersionStatus.EMBEDDING and await self.repo.try_lock(version.id):
+            if version.status == VersionStatus.EMBEDDING and await self.repo.jobs.try_lock(
+                version.id
+            ):
                 continue
             raise IngestionConflict
         for version in versions:
             version.status = VersionStatus.CHUNKED
             version.error_code = None
-            await self.repo.enqueue(version, self.bucket, self.settings)
+            await self.repo.jobs.enqueue(version, self.bucket, self.settings)
         return len(versions)

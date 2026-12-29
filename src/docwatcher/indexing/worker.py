@@ -13,10 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.indexing.embeddings import Embeddings, ModelMismatch
+from docwatcher.indexing.repository import VectorJobRepository, lock_key
 from docwatcher.infrastructure.qdrant import Qdrant
 from docwatcher.infrastructure.tei import TEI
 from docwatcher.models import Document, DocumentChunk, DocumentVersion, VectorCollection, VectorJob
-from docwatcher.models.indexing import lock_key, retire
 from docwatcher.observability import metrics
 
 logger = logging.getLogger(__name__)
@@ -157,7 +157,7 @@ async def _finish(conn: AsyncConnection, job: VectorJob, error: str | None) -> N
             version.status = VersionStatus.FAILED if error else VersionStatus.INDEXED
             version.error_code = error
             if not error:
-                await retire(session, job.version_id, keep=job.collection)
+                await VectorJobRepository(session).retire(job.version_id, keep=job.collection)
 
 
 def failure_code(exc: Exception) -> str:

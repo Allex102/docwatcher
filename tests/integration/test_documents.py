@@ -8,6 +8,7 @@ from datetime import timedelta
 from hashlib import sha256
 from threading import Event
 from typing import Any, BinaryIO
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -20,6 +21,8 @@ from docwatcher.config import Settings
 from docwatcher.documents.cleanup import DocumentCleanup
 from docwatcher.documents.repository import DocumentRepository
 from docwatcher.documents.service import DocumentAccess, DocumentSession, ProcessingService
+from docwatcher.documents.validation import inspect_file
+from docwatcher.dto import FileInfo
 from docwatcher.exceptions import StorageUnavailable
 from docwatcher.indexing import worker
 from docwatcher.indexing.embeddings import Embeddings
@@ -275,22 +278,59 @@ async def test_delete_while_uploading(scenario: Scenario, monkeypatch: pytest.Mo
     assert not scenario.object_keys()
 
 
+async def test_upload_rechecks_access_after_file_inspection(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = scenario.app.state
+    started, resume = Event(), Event()
+
+    def inspect(name: str, stream: BinaryIO) -> FileInfo:
+        started.set()
+        assert resume.wait(10)
+        return inspect_file(name, stream)
+
+    monkeypatch.setattr("docwatcher.documents.use_cases.inspect_file", inspect)
+    put = Mock(wraps=scenario.storage.put)
+    monkeypatch.setattr(scenario.storage, "put", put)
+    request = asyncio.create_task(scenario.client.post(path, files=files))
+    try:
+        assert await asyncio.to_thread(started.wait, 10)
+        assert state.engine.pool.checkedout() == 0
+        async with state.session_factory.begin() as db:
+            await db.execute(
+                update(Membership)
+                .where(
+                    Membership.tenant_id == UUID(scenario.client.headers["X-Tenant-ID"]),
+                    Membership.user_id == UUID(scenario.client.headers["X-User-ID"]),
+                )
+                .values(blocked=True)
+            )
+    finally:
+        resume.set()
+        response = await request
+    assert response.status_code == 403
+    put.assert_not_called()
+    async with state.session_factory() as db:
+        assert not await db.scalar(
+            select(PendingUpload).where(PendingUpload.bucket == scenario.storage.bucket)
+        )
+
+
 @pytest.mark.parametrize("stage", ["before_commit", "after_commit"])
 async def test_failed_or_unconfirmed_commit(
     scenario: Scenario, stage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transaction = DocumentAccess.transaction
-    commits = 0
+    put = Mock(wraps=scenario.storage.put)
+    monkeypatch.setattr(scenario.storage, "put", put)
 
     @asynccontextmanager
     async def interrupt_finalization(
         service: DocumentAccess, *, write: bool = False
     ) -> AsyncIterator[DocumentSession]:
-        nonlocal commits
-        commits += 1
         async with transaction(service, write=write) as repo:
             yield repo
-            if commits == 2 and stage == "before_commit":
+            if put.called and stage == "before_commit":
                 # Fail only at PostgreSQL COMMIT, after a successful PUT and flush.
                 await repo.documents.session.execute(
                     text(
@@ -298,13 +338,13 @@ async def test_failed_or_unconfirmed_commit(
                     )
                 )
                 await repo.documents.session.execute(text("INSERT INTO bad_commit VALUES (1), (1)"))
-        if commits == 2 and stage == "after_commit":
+        if put.called and stage == "after_commit":
             raise ConnectionError("simulated lost response")
 
     with monkeypatch.context() as patch:
         patch.setattr(DocumentAccess, "transaction", interrupt_finalization)
         response = await scenario.client.post(path, files=files)
-    assert commits == 2
+    put.assert_called_once()
     assert response.status_code == 500
     assert scenario.app.state.engine.pool.checkedout() == 0
     expected = 1 if stage == "after_commit" else 0
@@ -604,6 +644,50 @@ async def test_worker_lease_fences_abandoned_result(
     assert await publish_batch(factory, storage.bucket, send) == 1
     await process(factory, storage, settings, sent[-1])
     assert (await scenario.client.get(url)).json()["versions"][0]["status"] == "chunked"
+
+
+async def test_changed_bucket_preserves_document_and_jobs(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, storage, client = scenario.app.state, scenario.storage, scenario.client
+    created = (await client.post(path, files=files)).raise_for_status().json()
+    doc_id = UUID(created["document_id"])
+    url = f"{path}/{doc_id}"
+
+    async def consume(message: Message) -> None:
+        await process(state.session_factory, storage, state.settings, message)
+
+    assert await publish_batch(state.session_factory, storage.bucket, consume) == 1
+    async with state.session_factory() as db:
+        job = (await db.scalars(select(VectorJob).where(VectorJob.document_id == doc_id))).one()
+        version_id = job.version_id
+        before = (job.run_id, job.bucket, job.available_at)
+        assert before[2] is not None
+        assert await db.get(IngestionEvent, version_id) is None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "bucket", f"other-{uuid4().hex}")
+        read, put = Mock(), Mock()
+        patch.setattr(storage, "read", read)
+        patch.setattr(storage, "put", put)
+        for response in (
+            await client.get(url + "/versions/1/download"),
+            await client.post(url + "/versions", files=files),
+            await client.post(url + "/versions/1/reprocess"),
+            await client.post(url + "/reindex"),
+        ):
+            assert response.status_code == 503
+            assert response.json()["code"] == "storage_unavailable"
+        read.assert_not_called()
+        put.assert_not_called()
+
+    async with state.session_factory() as db:
+        job = (await db.scalars(select(VectorJob).where(VectorJob.document_id == doc_id))).one()
+        assert (job.run_id, job.bucket, job.available_at) == before
+        assert await db.get(IngestionEvent, version_id) is None
+    (version,) = (await client.get(url)).json()["versions"]
+    assert version["status"] == "chunked"
+    assert (await client.get(url + "/versions/1/download")).content == b"hello"
 
 
 async def test_reprocess_version(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:

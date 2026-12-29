@@ -16,8 +16,8 @@ from .dto import Profile, SessionInfo, TokenPair
 from .security import decode, digest, hash_password, issue_tokens, verify_password
 
 
-async def create_user(tx: Repositories, email: str, password: SecretStr) -> UUID:
-    uid = await tx.users.create(email, await hash_password(password))
+async def create_user(tx: Repositories, email: str, password_hash: str) -> UUID:
+    uid = await tx.users.create(email, password_hash)
     if uid is None:
         raise Conflict
     return uid
@@ -36,28 +36,36 @@ class AuthUseCases:
     settings: Settings
 
     async def register(self, tenant_name: str, email: str, password: SecretStr) -> TokenPair:
+        password_hash = await hash_password(password)
         async with self.uow.transaction() as tx:
-            uid = await create_user(tx, email.lower(), password)
+            uid = await create_user(tx, email.lower(), password_hash)
             tenant = await tx.tenants.create(tenant_name)
             member = await join(tx, tenant, uid, "owner")
             tx.audit.by(member, "tenant.created", tenant)
             return AccessService(tx).start_session(member, self.settings)
 
     async def login(self, tenant: UUID, email: str, password: SecretStr) -> TokenPair:
+        email = email.lower()
+        async with self.uow.transaction() as tx:
+            user = await tx.users.credentials(email)
+        # Waiting for an Argon2 slot must not reserve a database connection.
+        valid = await verify_password(password, user.password_hash if user else None)
+        if user is None:
+            raise Unauthorized
         async with self.uow.transaction() as tx:
             access = AccessService(tx)
-            user = await tx.users.by_email(email.lower())
-            valid = await verify_password(password, user.password_hash if user else None)
-            if valid and user is not None:
+            if await tx.users.credentials(email, lock=True) != user:
+                raise Unauthorized
+            if valid:
                 try:
-                    member = await access.membership(tenant, user.id)
+                    member = await access.membership(tenant, user.user_id)
                 except Forbidden:
                     pass
                 else:
                     return access.start_session(member, self.settings)
             # Never attribute an unverified login to the target account.
-            if user is not None and await tx.members.role(tenant, user.id) is not None:
-                tx.audit.record(tenant, None, "login.failed", user.id)
+            if await tx.members.role(tenant, user.user_id) is not None:
+                tx.audit.record(tenant, None, "login.failed", user.user_id)
         # Commit the failed attempt before reporting the error.
         if valid:
             raise Forbidden
@@ -66,26 +74,37 @@ class AuthUseCases:
     async def accept_invite(self, token: SecretStr, password: SecretStr) -> TokenPair:
         token_digest = digest(token.get_secret_value())
         async with self.uow.transaction() as tx:
+            invitation = await tx.invitations.by_digest(token_digest)
+            if invitation is None or invitation.expires_at <= datetime.now(UTC):
+                raise Forbidden
+            issuer = (invitation.tenant_id, invitation.issuer_id)
+            actor = await AccessService(tx).membership(*issuer)
+            if not can_manage(actor.role, invitation.role):
+                raise Forbidden
+            user = await tx.users.credentials(invitation.email)
+
+        if user is None:
+            password_hash = await hash_password(password)
+        elif not await verify_password(password, user.password_hash):
+            raise Unauthorized
+
+        async with self.uow.transaction() as tx:
             access = AccessService(tx)
             # Lock issuer before invitation, in the same order as admin revocation.
-            issuer = await tx.invitations.issuer(token_digest)
-            if issuer is None:
-                raise Forbidden
             actor = await access.membership(*issuer)
-            invitation = await tx.invitations.lock(token_digest)
             if (
-                invitation is None
+                await tx.invitations.by_digest(token_digest, lock=True) != invitation
                 or invitation.expires_at <= datetime.now(UTC)
                 or not can_manage(actor.role, invitation.role)
             ):
                 raise Forbidden
-            user = await tx.users.by_email(invitation.email)
             if user is None:
-                uid = await create_user(tx, invitation.email, password)
+                # The unique constraint also guards concurrent registration.
+                uid = await create_user(tx, invitation.email, password_hash)
             else:
-                if not await verify_password(password, user.password_hash):
+                if await tx.users.credentials(invitation.email, lock=True) != user:
                     raise Unauthorized
-                uid = user.id
+                uid = user.user_id
             member = await join(tx, actor.tenant_id, uid, invitation.role)
             if not await tx.invitations.cancel(actor.tenant_id, actor.user_id, invitation.id):
                 raise Forbidden
@@ -115,7 +134,7 @@ class AccountUseCases:
         async with self.access.account() as (_, current):
             member = current.member
             return Profile(
-                session_id=current.session.id,
+                session_id=current.auth_session.id,
                 user_id=member.user_id,
                 tenant_id=member.tenant_id,
                 email=current.user.email,
@@ -126,8 +145,8 @@ class AccountUseCases:
 
     async def logout(self) -> None:
         async with self.access.account() as (tx, current):
-            current.session.revoked_at = datetime.now(UTC)
-            tx.audit.by(current.member, "session.logout", current.session.id)
+            current.auth_session.revoked_at = datetime.now(UTC)
+            tx.audit.by(current.member, "session.logout", current.auth_session.id)
 
     async def sessions(self) -> list[SessionInfo]:
         async with self.access.account() as (tx, current):

@@ -5,17 +5,17 @@ from sqlalchemy import Select, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from docwatcher.access.predicates import readable
-from docwatcher.config import Settings
 from docwatcher.exceptions import DocumentNotFound
+from docwatcher.indexing.repository import VectorJobRepository
 from docwatcher.infrastructure.repository import Repository
 from docwatcher.models import ChatTurn, Document, DocumentVersion, IngestionEvent
 from docwatcher.models.documents import PendingUpload
-from docwatcher.models.indexing import enqueue, lock_key, retire, suspend
 
 
 class DocumentRepository:
     def __init__(self, session: AsyncSession, tenant: UUID, owner: UUID):
         self.session = session
+        self.jobs = VectorJobRepository(session)
         self.tenant = tenant
         self.owner = owner
         self.owned = select(Document).where(
@@ -105,22 +105,11 @@ class DocumentRepository:
         await self.session.delete(event)
         await self.session.flush()
 
-    async def suspend(self, version_id: UUID) -> None:
-        await suspend(self.session, version_id)
-
-    async def enqueue(self, version: DocumentVersion, bucket: str, settings: Settings) -> None:
-        await enqueue(self.session, version, bucket, settings)
-
-    async def try_lock(self, version_id: UUID) -> bool:
-        return bool(
-            await self.session.scalar(select(func.pg_try_advisory_xact_lock(lock_key(version_id))))
-        )
-
     async def retire_versions(self, doc: Document, delay: timedelta) -> list[str]:
         doc.delete_retry_at = func.now() + delay
         versions = await self.versions(doc)
         for version in versions:
-            await retire(self.session, version.id)
+            await self.jobs.retire(version.id)
         return [v.object_key for v in versions]
 
 

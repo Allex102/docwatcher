@@ -4,9 +4,9 @@ import asyncio
 import logging
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from docwatcher.database import DATABASE_ERRORS
 from docwatcher.models import IngestionEvent, VectorJob
 
 from . import metrics
@@ -45,6 +45,6 @@ async def monitor(factory: async_sessionmaker[AsyncSession], bucket: str) -> Non
         try:
             async with asyncio.timeout(3), factory() as db:
                 await snapshot(db, bucket)
-        except (SQLAlchemyError, OSError):
+        except DATABASE_ERRORS:
             logger.warning("Queue metrics unavailable")
         await asyncio.sleep(30)

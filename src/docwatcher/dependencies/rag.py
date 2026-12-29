@@ -16,10 +16,9 @@ async def get_rag_service(
 ) -> RAGUseCases:
     response.headers["Cache-Control"] = "private, no-store"
     state = request.app.state
-    retrieval = RetrievalService(docs, state.retriever, state.reranker)
-    if request.method == "POST":
-        # Only a verified session can spend a user's quota.
-        await retrieval.check_access()
-        policy = "search" if request.scope["route"].path == "/api/v1/search" else "chat"
+
+    def charge(policy: str) -> None:
         state.limits.check(policy, (docs.tenant, docs.owner))
-    return RAGUseCases(retrieval, state.generator)
+
+    retrieval = RetrievalService(docs, state.retriever, state.reranker, charge=charge)
+    return RAGUseCases(retrieval, state.generator, request_started=request.state.started_at)

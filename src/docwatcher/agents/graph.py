@@ -44,6 +44,8 @@ async def retrieve(
     timings: dict[str, float],
     run: AgentRun,
 ) -> list[Result]:
+    # Verify membership and quota before preparing tools or sending anything to the planner.
+    await service.check_access("chat")
     tools = DocumentTools(service, request, timings)
     registry = tools.registry()
     schemas = [convert_to_openai_tool(tool) for tool in registry.values()]
@@ -112,10 +114,8 @@ async def retrieve(
             return END
         return "execute" if state["pending"] else "plan"
 
-    # No persistence or LangSmith payload tracing. Verify membership before sending
-    # even the first question to the planner, without holding SQL open.
+    # No persistence or LangSmith payload tracing.
     with tracing_context(enabled=False):
-        await service.check_access()
         if request.compare_versions:
             # Explicit comparison never falls back to latest-version search.
             await invoke("compare_versions", {})

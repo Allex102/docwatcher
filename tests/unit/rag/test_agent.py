@@ -1,5 +1,8 @@
 import asyncio
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from time import perf_counter
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -11,11 +14,13 @@ from docwatcher.agents.enums import AgentVars, StopReason
 from docwatcher.agents.graph import retrieve
 from docwatcher.agents.metrics import AgentRun
 from docwatcher.config import Settings
+from docwatcher.dependencies.documents import get_document_access
 from docwatcher.dto.search import Question, Search
 from docwatcher.exceptions import ContextChanged, Forbidden, LLMUnavailable
 from docwatcher.infrastructure.llama_cpp import LlamaCpp
 from docwatcher.llm.contracts import Usage
 from docwatcher.llm.planner import Plan, ToolCall
+from docwatcher.main import create_app
 from docwatcher.rag.generation import Generator
 from docwatcher.rag.use_cases import RAGUseCases
 from tests.support.rag_samples import result, tool_call
@@ -172,6 +177,7 @@ async def test_agent_no_text_fallback() -> None:
     service.hydrate.return_value = []
     run = AgentRun()
     assert await retrieve(service, service.generator, q, {}, run) == []
+    service.check_access.assert_awaited_once_with("chat")
     assert run.calls == ["search_documents"]
     assert run.fallback and run.stop_reason == StopReason.MODEL_STOP
     assert service.retrieve.await_args.args[:2] == (q.question, q)
@@ -185,6 +191,51 @@ async def test_agent_membership_before_planning() -> None:
             service, service.generator, Question(question="q", agentic=True), {}, AgentRun()
         )
     service.generator.model.plan.assert_not_awaited()
+
+
+async def test_agent_deadline_covers_first_access_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = create_app()
+    state = app.state
+    state.generator = Mock(timeout=0.25)
+    state.tracer = None
+    state.retriever, state.reranker, state.limits = Mock(), None, Mock()
+    entered, released = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def blocked_transaction() -> AsyncIterator[Mock]:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+            yield Mock()
+        finally:
+            released.set()
+
+    docs = Mock(transaction=blocked_transaction)
+    app.dependency_overrides[get_document_access] = lambda: docs
+    warning = Mock()
+    monkeypatch.setattr("docwatcher.rag.use_cases.logger.warning", warning)
+    async with (
+        asyncio.timeout(3),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api,
+    ):
+        response = await api.post(
+            "/api/v1/chat/completions", json={"question": "test", "agentic": True}
+        )
+    assert response.status_code == 503 and response.json()["code"] == "llm_unavailable"
+    assert entered.is_set() and released.is_set()
+    state.generator.model.plan.assert_not_called()
+    assert [call.args[0] for call in state.limits.check.call_args_list] == ["api"]
+    assert json.loads(warning.call_args.args[0])["agent_stop_reason"] == "timeout"
+
+
+async def test_agent_does_not_restart_expired_http_budget() -> None:
+    mock = service_with()
+    mock.generator.timeout = 1
+    service = RAGUseCases(mock, mock.generator, request_started=perf_counter() - 2)
+    with pytest.raises(LLMUnavailable):
+        await service.answer(Question(question="q", agentic=True))
+    mock.check_access.assert_not_awaited()
+    mock.generator.model.plan.assert_not_awaited()
 
 
 @pytest.mark.parametrize("stage", ["plan", "generate"])

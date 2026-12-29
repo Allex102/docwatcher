@@ -3,10 +3,10 @@
 import asyncio
 import logging
 
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docwatcher.auth.repository import prune_expired
+from docwatcher.database import DATABASE_ERRORS
 from docwatcher.documents.cleanup import DocumentCleanup
 from docwatcher.documents.storage import DocumentStorage
 from docwatcher.infrastructure.unit_of_work import UnitOfWork
@@ -23,6 +23,6 @@ async def maintain(factory: async_sessionmaker[AsyncSession], storage: DocumentS
             recovered = await cleanup.recover_deletions(storage)
             if expired or recovered:
                 logger.info("Maintenance: expired=%d recovered_deletions=%d", expired, recovered)
-        except (SQLAlchemyError, OSError):
+        except DATABASE_ERRORS:
             logger.warning("Maintenance deferred: database unavailable")
         await asyncio.sleep(60)

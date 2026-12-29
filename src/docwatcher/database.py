@@ -1,6 +1,10 @@
+from asyncpg import PostgresError  # type: ignore[import-untyped]
 from sqlalchemy import URL
+from sqlalchemy.exc import SQLAlchemyError
 
 from docwatcher.config import DatabaseSettings
+
+DATABASE_ERRORS = (OSError, SQLAlchemyError, PostgresError)
 
 
 def database_url(db: DatabaseSettings) -> URL:
