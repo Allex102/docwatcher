@@ -17,7 +17,9 @@ services:
 
   seaweedfs:
     image: ${DOCKER_MIRROR:-}chrislusf/seaweedfs:4.58
-    command: mini -dir=/data -ip=seaweedfs -admin.ui=false -webdav=false -mq.broker=false -s3.port.iceberg=0
+    command: >-
+      mini -dir=/data -ip=seaweedfs -admin.ui=false -webdav=false -mq.broker=false -s3.port.iceberg=0
+      ${SEAWEEDFS_VOLUME_SIZE_MB:+-master.volumeSizeLimitMB=${SEAWEEDFS_VOLUME_SIZE_MB:-}}
     environment:
       AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?Set S3_ACCESS_KEY}
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?Set S3_SECRET_KEY}
@@ -166,6 +168,7 @@ services:
       - -ngl
       - "99"
       - --jinja
+      - --metrics
 
   backend:
     image: docwatcher-backend:dev
@@ -179,47 +182,62 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
-    environment: &app-env
-      LLM_URL: ${LLM_URL:-http://llama:8080}
-      LLM_MODEL: ${LLM_MODEL:-qwen3-8b}
-      LLM_TIMEOUT: ${LLM_TIMEOUT:-120}
-      LLM_CONTEXT_SIZE: ${LLM_CONTEXT_SIZE:-4096}
-      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-512}
-      RERANKER_URL: http://reranker:80
-      RERANKER_TIMEOUT: ${RERANKER_TIMEOUT:-30}
-      RAG_MIN_SCORE: ${RAG_MIN_SCORE:-0.8}
-      QDRANT_TIMEOUT: ${QDRANT_TIMEOUT:-30}
-      EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-120}
-      CACHE_LIMIT: ${CACHE_LIMIT:-4096}
-      INDEXER_POLL_SECONDS: ${INDEXER_POLL_SECONDS:-5}
-      INDEXER_RECONCILE_SECONDS: ${INDEXER_RECONCILE_SECONDS:-900}
-      QDRANT_URL: http://qdrant:6333
-      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-docwatcher_e5_v1}
-      EMBEDDING_URL: http://embeddings:80
-      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-intfloat/multilingual-e5-small}
-      EMBEDDING_REVISION: ${EMBEDDING_REVISION:-main}
-      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-8}
-      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
-      INGESTION_TIMEOUT: ${INGESTION_TIMEOUT:-120}
-      PARSER_MEMORY_MB: ${PARSER_MEMORY_MB:-512}
-      CHUNK_SIZE: ${CHUNK_SIZE:-1000}
-      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-150}
-      S3_ENDPOINT_URL: http://seaweedfs:8333
-      NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1},seaweedfs"
-      no_proxy: "${no_proxy:-localhost,127.0.0.1},seaweedfs"
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
-      S3_SECRET_KEY: ${S3_SECRET_KEY}
-      S3_BUCKET: ${S3_BUCKET:-documents}
-      S3_CONNECT_TIMEOUT: ${S3_CONNECT_TIMEOUT:-3}
-      S3_READ_TIMEOUT: ${S3_READ_TIMEOUT:-30}
-      S3_MAX_POOL_CONNECTIONS: ${S3_MAX_POOL_CONNECTIONS:-10}
-      DB_HOST: postgres
-      APP_ENV: ${APP_ENV:-development}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      DB_PORT: "5432"
-      DB_NAME: ${DB_NAME}
-      DB_USER: ${DB_USER}
-      DB_PASSWORD: ${DB_PASSWORD}
+    environment:
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      JWT_ACCESS_TOKEN_EXPIRE_MINUTES: ${JWT_ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      JWT_REFRESH_TOKEN_EXPIRE_DAYS: ${JWT_REFRESH_TOKEN_EXPIRE_DAYS:-7}
+      API_REQUESTS_PER_MINUTE: ${API_REQUESTS_PER_MINUTE:-300}
+      AUTH_REQUESTS_PER_MINUTE: ${AUTH_REQUESTS_PER_MINUTE:-20}
+      SEARCH_REQUESTS_PER_MINUTE: ${SEARCH_REQUESTS_PER_MINUTE:-120}
+      CHAT_REQUESTS_PER_MINUTE: ${CHAT_REQUESTS_PER_MINUTE:-30}
+      LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      <<: &app-env
+        DOCWATCHER_METRICS_PORT: "9101"
+        METRICS_HOST: "0.0.0.0"
+        LLM_URL: ${LLM_URL:-http://llama:8080}
+        LLM_MODEL: ${LLM_MODEL:-qwen3-8b}
+        LLM_TIMEOUT: ${LLM_TIMEOUT:-120}
+        LLM_CONTEXT_SIZE: ${LLM_CONTEXT_SIZE:-4096}
+        LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-512}
+        RERANKER_URL: http://reranker:80
+        RERANKER_TIMEOUT: ${RERANKER_TIMEOUT:-30}
+        RAG_MIN_SCORE: ${RAG_MIN_SCORE:-0.8}
+        QDRANT_TIMEOUT: ${QDRANT_TIMEOUT:-30}
+        EMBEDDING_TIMEOUT: ${EMBEDDING_TIMEOUT:-120}
+        CACHE_LIMIT: ${CACHE_LIMIT:-4096}
+        INDEXER_POLL_SECONDS: ${INDEXER_POLL_SECONDS:-5}
+        INDEXER_RECONCILE_SECONDS: ${INDEXER_RECONCILE_SECONDS:-900}
+        QDRANT_URL: http://qdrant:6333
+        QDRANT_COLLECTION: ${QDRANT_COLLECTION:-docwatcher_e5_v1}
+        EMBEDDING_URL: http://embeddings:80
+        EMBEDDING_MODEL: ${EMBEDDING_MODEL:-intfloat/multilingual-e5-small}
+        EMBEDDING_REVISION: ${EMBEDDING_REVISION:-main}
+        EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-8}
+        KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+        INGESTION_TIMEOUT: ${INGESTION_TIMEOUT:-120}
+        PARSER_MEMORY_MB: ${PARSER_MEMORY_MB:-512}
+        CHUNK_SIZE: ${CHUNK_SIZE:-1000}
+        CHUNK_OVERLAP: ${CHUNK_OVERLAP:-150}
+        S3_ENDPOINT_URL: http://seaweedfs:8333
+        NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1},seaweedfs"
+        no_proxy: "${no_proxy:-localhost,127.0.0.1},seaweedfs"
+        S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+        S3_SECRET_KEY: ${S3_SECRET_KEY}
+        S3_BUCKET: ${S3_BUCKET:-documents}
+        S3_CONNECT_TIMEOUT: ${S3_CONNECT_TIMEOUT:-3}
+        S3_READ_TIMEOUT: ${S3_READ_TIMEOUT:-30}
+        S3_MAX_POOL_CONNECTIONS: ${S3_MAX_POOL_CONNECTIONS:-10}
+        DB_HOST: postgres
+        APP_ENV: ${APP_ENV:-development}
+        LOG_LEVEL: ${LOG_LEVEL:-INFO}
+        DB_PORT: "5432"
+        DB_NAME: ${DB_NAME}
+        DB_USER: ${DB_USER}
+        DB_PASSWORD: ${DB_PASSWORD}
     volumes:
       - ./src:/app/src
       - ./tests:/app/tests
@@ -265,7 +283,61 @@ services:
       embeddings:
         condition: service_healthy
 
+  prometheus:
+    image: ${DOCKER_MIRROR:-}prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-Y", "off", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 10s
+      timeout: 4s
+      retries: 10
+    restart: unless-stopped
+
+  grafana:
+    image: ${DOCKER_MIRROR:-}grafana/grafana:12.3.2
+    profiles: [monitoring]
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1},prometheus"
+      no_proxy: "${no_proxy:-localhost,127.0.0.1},prometheus"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        test "$${#GF_SECURITY_ADMIN_PASSWORD}" -ge 12 || { echo "Set GRAFANA_ADMIN_PASSWORD (12+ characters)" >&2; exit 1; }
+        exec /run.sh
+    volumes:
+      - ./monitoring/grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./monitoring/grafana/provisioning/dashboards/docwatcher.yml:/etc/grafana/provisioning/dashboards/docwatcher.yml:ro
+      - ./monitoring/grafana/dashboards:/var/lib/docwatcher/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "wget", "-Y", "off", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 4s
+      retries: 10
+    restart: on-failure:3
+
 volumes:
+  prometheus_data:
+  grafana_data:
   embedding_data:
   reranker_data:
   qdrant_data:

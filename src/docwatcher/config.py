@@ -7,6 +7,7 @@ from pydantic import (
     Field,
     PositiveInt,
     SecretStr,
+    field_validator,
     model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -73,11 +74,54 @@ class Settings(BaseSettings):
     chunk_overlap: int = Field(default=150, ge=0)
     s3: S3Settings | None = None
     app_env: Literal["development", "testing", "production"] = "development"
+    jwt_secret_key: SecretStr | None = Field(default=None, min_length=32)
+    jwt_algorithm: Literal["HS256"] = "HS256"
+    jwt_access_token_expire_minutes: int = Field(default=30, ge=1, le=1440)
+    jwt_refresh_token_expire_days: int = Field(default=7, ge=1, le=90)
     api_port: Port = 8000
+    api_requests_per_minute: PositiveInt = 300
+    auth_requests_per_minute: PositiveInt = 20
+    chat_requests_per_minute: PositiveInt = 30
+    search_requests_per_minute: PositiveInt = 120
+    metrics_host: NonEmpty = "127.0.0.1"
+    metrics_port: int = Field(default=0, ge=0, le=65535)
+    langfuse_enabled: bool = False
+    langfuse_base_url: AnyHttpUrl | None = None
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     cache_limit: PositiveInt = DEFAULT_CACHE_LIMIT
     indexer_poll_seconds: PositiveInt = 5
     indexer_reconcile_seconds: PositiveInt = 900
+
+    @field_validator(
+        "jwt_secret_key",
+        "langfuse_base_url",
+        "langfuse_public_key",
+        "langfuse_secret_key",
+        mode="before",
+    )
+    @classmethod
+    def empty_value(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @model_validator(mode="after")
+    def check_tracing(self) -> "Settings":
+        if self.langfuse_enabled:
+            url = self.langfuse_base_url
+            if not url or not self.langfuse_public_key or not self.langfuse_secret_key:
+                raise ValueError("Langfuse requires a URL and both project keys")
+            if url.username or url.password or url.query or url.fragment:
+                raise ValueError("Use a Langfuse base URL without credentials, query or fragment")
+            if url.scheme != "https" and url.host not in {
+                "localhost",
+                "127.0.0.1",
+                "[::1]",
+                "langfuse",
+                "langfuse-web",
+            }:
+                raise ValueError("Remote Langfuse requires HTTPS")
+        return self
 
     @property
     def model_version(self) -> str:

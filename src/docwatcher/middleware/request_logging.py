@@ -14,6 +14,8 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from docwatcher.exceptions.base import AppError
 from docwatcher.exceptions.handler import error_response
+from docwatcher.middleware.limits import RateLimited, client_address
+from docwatcher.observability.metrics import observe_request
 
 logger = logging.getLogger("docwatcher.requests")
 
@@ -44,8 +46,16 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
     request.state.request_id = request_id
     diagnostics: dict[str, object] = {}
     start = perf_counter()
+    request.state.started_at = start
     try:
+        limits = getattr(request.app.state, "limits", None)
+        if limits and request.scope["path"].startswith("/api/v1/"):
+            limits.check("api", client_address(request))
         response = await call_next(request)
+    except RateLimited as limit:
+        request.state.error_type = type(limit).__name__
+        response = error_response(request, limit.status_code, limit.code, limit.detail)
+        response.headers["Retry-After"] = str(limit.retry_after)
     except Exception as exc:  # noqa: BLE001 - final HTTP error boundary
         frames = extract_tb(exc.__traceback__, limit=-8)
         if frames:
@@ -65,9 +75,15 @@ async def log_request(request: Request, call_next: RequestResponseEndpoint) -> R
         response = error_response(request, 413, "request_too_large", "Request body too large")
 
     response.headers["X-Request-ID"] = request_id
+    if request.url.path.startswith("/api/v1/"):
+        response.headers["Cache-Control"] = "private, no-store"
     status = response.status_code
 
     route = getattr(request.scope.get("route"), "path", None)
+    observe_request(route, request.method, status, perf_counter() - start)
+    if trace_id := getattr(request.state, "trace_id", None):
+        response.headers["X-Trace-ID"] = trace_id
+        diagnostics["trace_id"] = trace_id
     if status >= 500:
         level = logging.ERROR
     elif route in {"/health", "/health/ready"} and 200 <= status < 300:

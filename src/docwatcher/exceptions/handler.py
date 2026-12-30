@@ -6,6 +6,9 @@ from fastapi.responses import JSONResponse
 from pydantic import JsonValue
 from starlette.exceptions import HTTPException
 
+from docwatcher.middleware.limits import RateLimited
+
+from .auth import Unauthorized
 from .base import AppError
 
 
@@ -30,7 +33,12 @@ def register_error_handlers(app: FastAPI) -> None:
     async def app_error(request: Request, exc: AppError) -> JSONResponse:
         request.state.error_type = type(exc.__cause__ or exc).__name__
         public = type(exc)
-        return error_response(request, public.status_code, public.code, public.detail)
+        response = error_response(request, public.status_code, public.code, public.detail)
+        if isinstance(exc, Unauthorized):
+            response.headers["WWW-Authenticate"] = "Bearer"
+        if isinstance(exc, RateLimited):
+            response.headers["Retry-After"] = str(exc.retry_after)
+        return response
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException) -> JSONResponse:

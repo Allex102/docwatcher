@@ -1,0 +1,142 @@
+import asyncio
+import json
+import logging
+from dataclasses import dataclass
+from time import perf_counter
+
+from docwatcher.agents.enums import StopReason
+from docwatcher.agents.metrics import AgentRun
+from docwatcher.dto.search import Answer, HistoryItem, Passage, Question, Search
+from docwatcher.exceptions import LLMUnavailable
+
+from .citations import abstain
+from .context import passage_neighbors, select_evidence
+from .generation import Generator
+from .service import RetrievalService
+from .timing import measure
+
+logger = logging.getLogger("docwatcher.requests.rag")
+
+
+@dataclass(frozen=True)
+class RAGUseCases:
+    retrieval: RetrievalService
+    generator: Generator
+    request_started: float | None = None
+
+    async def search(self, request: Search) -> list[Passage]:
+        await self.retrieval.check_access("search")
+        timings: dict[str, float] = {}
+        with measure(timings, "retrieval_ms"):
+            results = await self.retrieval.retrieve(request.query, request, timings)
+        logger.info(
+            json.dumps(
+                {
+                    "event": "search_completed",
+                    "mode": request.mode,
+                    "rerank": request.rerank,
+                    "retrieved_chunks": len(results),
+                    **timings,
+                }
+            )
+        )
+        return [r.passage for r in results]
+
+    async def answer(self, request: Question) -> Answer:
+        run = AgentRun()
+        if not request.agentic:
+            await self.retrieval.check_access("chat")
+            return await self._answer(request, run)
+        # Include HTTP setup and the first membership check in the same budget.
+        remaining: float = self.generator.timeout
+        if self.request_started is not None:
+            remaining -= perf_counter() - self.request_started
+        if remaining > 0:
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    return await self._answer(request, run)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+        run.stop_reason = run.stop_reason or StopReason.TIMEOUT
+        logger.warning(json.dumps({"event": "rag_agent_timeout", **run.fields()}))
+        raise LLMUnavailable
+
+    async def _answer(self, request: Question, run: AgentRun) -> Answer:
+        started = self.request_started if self.request_started is not None else perf_counter()
+        timings: dict[str, float] = {}
+        if request.agentic:
+            from docwatcher.agents.graph import retrieve as agent_retrieve
+
+            with measure(timings, "agent_ms"):
+                results = await agent_retrieve(
+                    self.retrieval, self.generator, request, timings, run
+                )
+        else:
+            results = await self.retrieval.retrieve(request.question, request, timings)
+        adjacent = None
+        if any(r.chunk_count > 1 for r in results):
+            adjacent = await self.retrieval.context_neighbors(request, results)
+        if not request.agentic:
+            # Unselected hits may still contain the boundary of a selected fact.
+            adjacent = passage_neighbors((r.passage for r in results), adjacent)
+            results = [r for r, _ in select_evidence(results, adjacent, request.top_k)]
+        retrieved = perf_counter()
+        generated = await self.generator.generate(
+            request.question,
+            [r.passage for r in results],
+            extractive=request.extractive,
+            adjacent=adjacent,
+            timings=timings,
+        )
+        if (
+            request.compare_versions
+            and not generated.answer.insufficient_context
+            and {s.version for s in generated.answer.sources} != set(request.compare_versions)
+        ):
+            generated.answer = abstain("insufficient_evidence")
+        finished = perf_counter()
+        # Compare the original chunks, even when only a slice fit the prompt.
+        included = {p.chunk_id for p in generated.context}
+        async with self.retrieval.transaction() as repo:
+            await repo.save_turn(
+                request,
+                [r for r in results if r.passage.chunk_id in included],
+                generated.answer,
+            )
+        usage = generated.generation
+        logger.info(
+            json.dumps(
+                {
+                    "event": "rag_completed",
+                    **timings,
+                    "mode": request.mode,
+                    "rerank": request.rerank,
+                    "extractive": request.extractive,
+                    "agentic": request.agentic,
+                    **run.fields(),
+                    "generation_calls": generated.tokens.calls,
+                    "generation_prompt_tokens": generated.tokens.prompt,
+                    "generation_completion_tokens": generated.tokens.completion,
+                    "retrieval_ms": round((retrieved - started) * 1000),
+                    "generation_ms": round((finished - retrieved) * 1000),
+                    "total_ms": round((perf_counter() - started) * 1000),
+                    "retrieved_chunks": len(results),
+                    "context_chunks": len(generated.context),
+                    "prompt_tokens": usage.prompt_tokens if usage else None,
+                    "completion_tokens": usage.completion_tokens if usage else None,
+                    "tokens_per_second": usage.tokens_per_second if usage else None,
+                    "citations": len(generated.answer.sources),
+                    "insufficient_context": generated.answer.insufficient_context,
+                    "reason": generated.answer.reason,
+                    "has_conflict": generated.answer.has_conflict,
+                    "conflict_review": generated.review_status,
+                }
+            )
+        )
+        return generated.answer
+
+    async def history(self, limit: int, offset: int) -> list[HistoryItem]:
+        async with self.retrieval.transaction() as repo:
+            return await repo.history(limit, offset)

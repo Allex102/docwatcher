@@ -2,19 +2,22 @@ from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, Path, Response, UploadFile
 
 from docwatcher.dependencies import get_document_service
 from docwatcher.documents.enums import ValidationSize
-from docwatcher.documents.service import DocumentService
-from docwatcher.models import Document, DocumentVersion
+from docwatcher.documents.use_cases import DocumentUseCases
 from docwatcher.schemas import Details, Summary, Version
+from docwatcher.schemas.documents import ReindexResult
+from docwatcher.schemas.mappers import present, present_list
+
+from .pagination import Limit, Offset
 
 router = APIRouter(
     prefix="/api/v1/documents", tags=["documents"], max_body_size=ValidationSize.MAX_BODY_SIZE
 )
 
-Service = Annotated[DocumentService, Depends(get_document_service)]
+Service = Annotated[DocumentUseCases, Depends(get_document_service)]
 
 
 @router.post(
@@ -24,8 +27,8 @@ Service = Annotated[DocumentService, Depends(get_document_service)]
     description="Создаёт документ и его первую версию из PDF, DOCX или TXT размером до 20 МиБ.",
     summary="Загрузить документ",
 )
-async def upload(file: UploadFile, service: Service) -> DocumentVersion:
-    return await service.upload(file.filename or "", file.file)
+async def upload(file: UploadFile, service: Service) -> Version:
+    return present(Version, await service.upload(file.filename or "", file.file))
 
 
 @router.post(
@@ -35,22 +38,18 @@ async def upload(file: UploadFile, service: Service) -> DocumentVersion:
     description="Сохраняет новый оригинал и присваивает ему следующий номер версии.",
     summary="Загрузить новую версию",
 )
-async def add_version(document_id: UUID, file: UploadFile, service: Service) -> DocumentVersion:
-    return await service.upload(file.filename or "", file.file, document_id)
+async def add_version(document_id: UUID, file: UploadFile, service: Service) -> Version:
+    return present(Version, await service.upload(file.filename or "", file.file, document_id))
 
 
 @router.get(
     "",
     response_model=list[Summary],
     summary="Получить список документов",
-    description="Возвращает документы владельца от новых к старым.",
+    description="Возвращает свои и доступные для чтения документы от новых к старым.",
 )
-async def documents(
-    service: Service,
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    offset: Annotated[int, Query(ge=0)] = 0,
-) -> list[Document]:
-    return await service.list_documents(limit, offset)
+async def documents(service: Service, limit: Limit = 20, offset: Offset = 0) -> list[Summary]:
+    return present_list(Summary, await service.list_documents(limit, offset))
 
 
 @router.get(
@@ -59,13 +58,7 @@ async def documents(
     description="Возвращает документ и его версии, начиная с последней.",
 )
 async def details(document_id: UUID, service: Service) -> Details:
-    doc, versions = await service.details(document_id)
-    return Details(
-        id=doc.id,
-        title=doc.title,
-        created_at=doc.created_at,
-        versions=[Version.model_validate(v) for v in versions],
-    )
+    return present(Details, await service.details(document_id))
 
 
 @router.get(
@@ -109,15 +102,16 @@ async def delete_document(document_id: UUID, service: Service) -> None:
 )
 async def reprocess(
     document_id: UUID, version: Annotated[int, Path(ge=1, le=2147483647)], service: Service
-) -> DocumentVersion:
-    return await service.reprocess(document_id, version)
+) -> Version:
+    return present(Version, await service.reprocess(document_id, version))
 
 
 @router.post(
     "/{document_id}/reindex",
+    response_model=dict[str, int],
     status_code=202,
     summary="Поставить в очередь индексацию сохранённых фрагментов документа",
     responses={409: {"description": "Нет готовых фрагментов или обработка ещё не завершена"}},
 )
-async def reindex(document_id: UUID, service: Service) -> dict[str, int]:
+async def reindex(document_id: UUID, service: Service) -> ReindexResult:
     return {"queued": await service.reindex(document_id)}

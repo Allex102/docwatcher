@@ -7,8 +7,8 @@ import httpx
 import pytest
 
 from docwatcher.config import Settings
-from docwatcher.rag.reranking import TEIReranker
-from tests.rag_samples import result
+from docwatcher.infrastructure.tei import TEIReranker
+from tests.support.rag_samples import result
 
 
 @pytest.mark.skipif(os.getenv("RUN_RERANK_TESTS") != "1", reason="Requires the TEI reranker")

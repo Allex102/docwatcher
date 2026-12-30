@@ -6,15 +6,15 @@ from uuid import UUID
 from langchain_core.tools import StructuredTool
 
 from docwatcher.dto import Result
+from docwatcher.dto.search import Passage, Question
 from docwatcher.exceptions import ContextChanged, LLMUnavailable
-from docwatcher.rag.context import trim_edges
+from docwatcher.rag.context import passage_neighbors, select_evidence
 from docwatcher.rag.query import comparison_query, preprocess
-from docwatcher.schemas import Question
 
 from .schemas import DocumentArgs, Empty, RelatedArgs, SearchArgs
 
 if TYPE_CHECKING:
-    from docwatcher.rag.service import RAGService
+    from docwatcher.rag.service import RetrievalService
 
 type Observation = list[dict[str, object]]
 
@@ -22,7 +22,7 @@ type Observation = list[dict[str, object]]
 class DocumentTools:
     """References exist only for this request. The model never supplies database IDs."""
 
-    def __init__(self, service: "RAGService", request: Question, timings: dict[str, float]):
+    def __init__(self, service: "RetrievalService", request: Question, timings: dict[str, float]):
         self.service = service
         self.request = request
         self.timings = timings
@@ -72,8 +72,7 @@ class DocumentTools:
 
     async def _catalog(self, document: int | None = None, *, versions: bool = False) -> Observation:
         target = self._resolve(document) if document is not None else None
-        async with self.service.transaction() as repo:
-            rows = await repo.catalog(self.request, target, versions=versions)
+        rows = await self.service.catalog(self.request, target, versions=versions)
         return [
             {
                 "document": self._reference(doc),
@@ -93,25 +92,20 @@ class DocumentTools:
     async def get_document_versions(self, document: int) -> Observation:
         return await self._catalog(document, versions=True)
 
-    async def _record(self, batch: list[Result]) -> Observation:
-        # Only usable text can occupy top_k or suppress the fallback. Preserve
-        # original chunks for rehydration and exact boundary checks in generation.
-        usable: list[Result] = []
-        observations: Observation = []
-        neighbors = {
-            (p.document_id, p.version, p.page_number, p.chunk_index): (p.start_offset, p.content)
-            for p in (r.passage for r in batch)
-        }
+    async def _usable(self, batch: list[Result]) -> list[tuple[Result, Passage]]:
+        adjacent = None
         if any(r.chunk_count > 1 for r in batch):
-            async with self.service.transaction() as repo:
-                neighbors.update(await repo.context_neighbors(self.request, batch))
-        for result in batch:
-            p = trim_edges(result.passage, neighbors)
-            if p is None or not p.content.strip():
-                continue
-            usable.append(result)
-            if len(observations) >= 5:
-                continue
+            adjacent = await self.service.context_neighbors(self.request, batch)
+        neighbors = passage_neighbors((r.passage for r in batch), adjacent)
+        return select_evidence(batch, neighbors, self.request.top_k)
+
+    async def _record(self, batch: list[Result]) -> Observation:
+        usable = await self._usable(batch)
+        if not usable:
+            return []
+        self.batches.append([result for result, _ in usable])
+        observations: Observation = []
+        for result, p in usable[:5]:
             self.chunks.append(result)
             observations.append(
                 {
@@ -122,8 +116,6 @@ class DocumentTools:
                     "text": p.content[:200],
                 }
             )
-        if usable:
-            self.batches.append(usable)
         return observations
 
     async def _search(
@@ -151,8 +143,7 @@ class DocumentTools:
     async def get_related_chunks(self, chunk: int) -> Observation:
         if chunk > len(self.chunks):
             raise LLMUnavailable
-        async with self.service.transaction() as repo:
-            related = await repo.related(self.request, self.chunks[chunk - 1])
+        related = await self.service.related(self.request, self.chunks[chunk - 1])
         return await self._record(related)
 
     async def compare_versions(self) -> Observation:
@@ -160,11 +151,12 @@ class DocumentTools:
         query = comparison_query(self.request.question)
         for number in self.request.compare_versions:
             batch = await self._search(query, self.request, number)
-            batch = [r for r in batch if r.passage.version == number]
-            if not batch:
+            usable = await self._usable([r for r in batch if r.passage.version == number])
+            if not usable:
                 self.batches.clear()
                 return []
-            self.batches.append(batch)
+            # Interleaving now reserves one usable result from each version even at top_k=2.
+            self.batches.append([result for result, _ in usable])
         return []
 
     def contributing_calls(self, results: list[Result]) -> int:
@@ -188,8 +180,7 @@ class DocumentTools:
                 if result is not None:
                     unique.setdefault(result.hit.id, result)
         selected = list(unique.values())[: self.request.top_k]
-        async with self.service.transaction() as repo:
-            current = await repo.hydrate(self.request, [r.hit for r in selected])
+        current = await self.service.hydrate(self.request, [r.hit for r in selected])
         if current != selected:
             raise ContextChanged
         return current

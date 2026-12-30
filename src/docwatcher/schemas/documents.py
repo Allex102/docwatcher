@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -22,9 +23,14 @@ class Version(BaseModel):
 class Summary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
+    owner_id: UUID
     title: str
     created_at: datetime
 
 
 class Details(Summary):
     versions: list[Version]
+
+
+class ReindexResult(TypedDict):
+    queued: int

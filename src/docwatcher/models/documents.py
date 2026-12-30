@@ -44,6 +44,16 @@ class Document(Record, Base):
     owner_id: Mapped[UUID]
     title: Mapped[str]
     deleting: Mapped[bool] = mapped_column(server_default="false")
+    delete_bucket: Mapped[str | None]
+    delete_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+Index(
+    "ix_documents_delete_due",
+    Document.delete_bucket,
+    Document.delete_retry_at,
+    postgresql_where=Document.deleting.is_(True),
+)
 
 
 Index(

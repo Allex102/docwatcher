@@ -14,13 +14,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=secret,id=ca_certs,target=/etc/ssl/certs/ca-certificates.crt \
     uv sync --system-certs --locked --no-install-project
 
-COPY src/ src/
-COPY alembic.ini ./
-COPY alembic/ alembic/
-COPY tests/ tests/
-RUN useradd --create-home --uid 1000 --shell /bin/bash docwatcher && \
-    chmod -R a+rX pyproject.toml alembic.ini alembic src tests
-COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
+# Keep the dependency layer reusable. VFS otherwise copies the entire
+# virtualenv for each source COPY, including the small config files.
+RUN --mount=type=bind,target=/build \
+    useradd --create-home --uid 1000 --shell /bin/bash docwatcher && \
+    cp -R /build/src /build/alembic /build/alembic.ini /build/tests /app/ && \
+    chmod -R a+rX pyproject.toml alembic.ini alembic src tests && \
+    install -m 755 /build/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 USER 1000:1000
 EXPOSE 8000

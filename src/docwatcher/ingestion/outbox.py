@@ -2,125 +2,47 @@
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from docwatcher.documents.enums import VersionStatus
-from docwatcher.models import Document, DocumentVersion, IngestionEvent
-from docwatcher.schemas import Message
+from docwatcher.ingestion.message import Message
+from docwatcher.ingestion.repository import IngestionRepository, LockedJob
 
 Factory = async_sessionmaker[AsyncSession]
 PUBLISH_LEASE = timedelta(seconds=60)
 STALE_AFTER = timedelta(minutes=15)
 
 
-@dataclass
-class Job:
-    session: AsyncSession
-    event: IngestionEvent
-    version: DocumentVersion
-
-    def release(self) -> None:
-        self.event.lease_id = None
-        self.event.lease_until = None
-
-
-def _jobs(bucket: str) -> Select[tuple[IngestionEvent, DocumentVersion]]:
-    return (
-        select(IngestionEvent, DocumentVersion)
-        .join(DocumentVersion, DocumentVersion.id == IngestionEvent.version_id)
-        .join(Document, Document.id == DocumentVersion.document_id)
-        .where(IngestionEvent.bucket == bucket, Document.deleting.is_(False))
-    )
-
-
 @asynccontextmanager
 async def lock_job(
     factory: Factory, bucket: str, message: Message, lease: UUID | None = None
-) -> AsyncIterator[Job | None]:
+) -> AsyncIterator[LockedJob | None]:
     """Reject obsolete deliveries and results from a superseded lease."""
-    query = _jobs(bucket).where(
-        IngestionEvent.version_id == message.version_id,
-        IngestionEvent.run_id == message.run_id,
-        IngestionEvent.attempt == message.attempt,
-        IngestionEvent.dead.is_(message.error_code is not None),
-        IngestionEvent.available_at <= func.now(),
-    )
-    if lease is not None:
-        query = query.where(IngestionEvent.lease_id == lease)
-    else:
-        # A delivery can beat its publisher's acknowledgement. Only a worker
-        # lease (published_at set) should prevent another worker starting.
-        query = query.where(
-            or_(
-                IngestionEvent.published_at.is_(None),
-                IngestionEvent.lease_until.is_(None),
-                IngestionEvent.lease_until <= func.now(),
-            )
-        )
-    async with factory.begin() as session:
-        row = (await session.execute(query.with_for_update())).one_or_none()
-        yield Job(session, row[0], row[1]) if row else None
+    async with factory.begin() as db:
+        yield await IngestionRepository(db).lock(bucket, message, lease)
 
 
 async def recover(factory: Factory, bucket: str, *, apply: bool = False) -> int:
     """Count or requeue abandoned deliveries without consuming a storage retry."""
-    query = _jobs(bucket).where(
-        IngestionEvent.dead.is_(False),
-        IngestionEvent.published_at.is_not(None),
-        or_(
-            IngestionEvent.lease_until <= func.now(),
-            (IngestionEvent.lease_until.is_(None))
-            & (IngestionEvent.published_at <= func.now() - STALE_AFTER),
-        ),
-    )
     if not apply:
-        async with factory() as session:
-            return await session.scalar(select(func.count()).select_from(query.subquery())) or 0
+        async with factory() as db:
+            return await IngestionRepository(db).count_stale(bucket, STALE_AFTER)
     count = 0
-    batch = query.order_by(IngestionEvent.published_at).limit(100).with_for_update(skip_locked=True)
+    batch_size = 100
     while True:
-        async with factory.begin() as session:
-            rows = (await session.execute(batch)).all()
-            for event, version in rows:
-                Job(session, event, version).release()
-                event.published_at = None
-                event.available_at = func.now()
-                version.status = VersionStatus.PENDING
-        count += len(rows)
-        if len(rows) < 100:
+        async with factory.begin() as db:
+            jobs = await IngestionRepository(db).lock_stale(bucket, STALE_AFTER, batch_size)
+            for job in jobs:
+                job.release()
+                job.event.published_at = None
+                job.defer(timedelta())
+                job.version.status = VersionStatus.PENDING
+        count += len(jobs)
+        if len(jobs) < batch_size:
             return count
-
-
-async def _reserve(factory: Factory, bucket: str, lease: UUID) -> Message | None:
-    query = (
-        _jobs(bucket)
-        .where(
-            IngestionEvent.published_at.is_(None),
-            IngestionEvent.available_at <= func.now(),
-            or_(IngestionEvent.lease_until.is_(None), IngestionEvent.lease_until <= func.now()),
-        )
-        .order_by(IngestionEvent.available_at, IngestionEvent.version_id)
-        .limit(1)
-        .with_for_update(skip_locked=True)
-    )
-    async with factory.begin() as session:
-        row = (await session.execute(query)).one_or_none()
-        if not row:
-            return None
-        event, version = row
-        event.lease_id = lease
-        event.lease_until = func.now() + PUBLISH_LEASE
-        return Message(
-            version_id=event.version_id,
-            run_id=event.run_id,
-            attempt=event.attempt,
-            error_code=version.error_code if event.dead else None,
-        )
 
 
 async def publish_batch(
@@ -130,7 +52,8 @@ async def publish_batch(
     count = 0
     while count < 50:
         lease = uuid4()
-        message = await _reserve(factory, bucket, lease)
+        async with factory.begin() as db:
+            message = await IngestionRepository(db).reserve(bucket, lease, PUBLISH_LEASE)
         if message is None:
             break
         try:
@@ -143,7 +66,7 @@ async def publish_batch(
         async with lock_job(factory, bucket, message, lease) as job:
             if job:
                 job.release()
-                job.event.published_at = func.now()
+                job.mark_published()
                 if job.version.status == VersionStatus.UPLOADED:
                     job.version.status = VersionStatus.PENDING
         count += 1

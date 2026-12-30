@@ -8,6 +8,7 @@ from datetime import timedelta
 from hashlib import sha256
 from threading import Event
 from typing import Any, BinaryIO
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -17,21 +18,28 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from docwatcher.config import Settings
-from docwatcher.documents.recovery import recover_uploads
+from docwatcher.documents.cleanup import DocumentCleanup
+from docwatcher.documents.enums import VersionStatus
 from docwatcher.documents.repository import DocumentRepository
-from docwatcher.documents.service import DocumentService
-from docwatcher.documents.storage import DocumentStorage
+from docwatcher.documents.service import DocumentAccess, DocumentSession, ProcessingService
+from docwatcher.documents.validation import inspect_file
+from docwatcher.dto import FileInfo
 from docwatcher.exceptions import StorageUnavailable
 from docwatcher.indexing import worker
-from docwatcher.indexing.embeddings import TEI, Embeddings
-from docwatcher.indexing.qdrant import Qdrant, match
+from docwatcher.indexing.embeddings import Embeddings
 from docwatcher.indexing.reconcile import reconcile
+from docwatcher.infrastructure.qdrant import Qdrant, match
+from docwatcher.infrastructure.s3 import S3Storage
+from docwatcher.infrastructure.tei import TEI
+from docwatcher.infrastructure.unit_of_work import UnitOfWork
+from docwatcher.ingestion.message import Message
 from docwatcher.ingestion.outbox import publish_batch, recover
 from docwatcher.ingestion.pipeline import process
 from docwatcher.main import create_app
 from docwatcher.models import (
     Document,
     DocumentChunk,
+    DocumentGrant,
     DocumentVersion,
     IngestionEvent,
     Membership,
@@ -41,7 +49,6 @@ from docwatcher.models import (
     VectorJob,
 )
 from docwatcher.models.documents import PendingUpload
-from docwatcher.schemas import Message
 
 pytestmark = [
     pytest.mark.postgres,
@@ -55,7 +62,7 @@ files = {"file": ("a.txt", b"hello")}
 class Scenario:
     app: FastAPI
     client: AsyncClient
-    storage: DocumentStorage
+    storage: S3Storage
     object_keys: Callable[[], list[str]]
     other_headers: dict[str, str]
     peer_headers: dict[str, str]
@@ -202,6 +209,50 @@ async def test_download_version(scenario: Scenario) -> None:
     assert (await client.get(url + "/1/download")).status_code == 503
 
 
+async def test_revoke_access_during_download(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, peer = scenario.client, scenario.peer_headers
+    factory = scenario.app.state.session_factory
+    created = await client.post(path, files=files)
+    doc_id = UUID(created.raise_for_status().json()["document_id"])
+    grant = DocumentGrant(
+        id=uuid4(),
+        tenant_id=UUID(client.headers["X-Tenant-ID"]),
+        document_id=doc_id,
+        user_id=UUID(peer["X-User-ID"]),
+    )
+    async with factory.begin() as session:
+        session.add(grant)
+    url = f"{path}/{doc_id}/versions/1/download"
+    assert (await client.get(url, headers=peer)).content == b"hello"
+
+    # Revoke while the storage call is in flight, after the first permission check.
+    fetched, resume = Event(), Event()
+    read = scenario.storage.read
+
+    def slow_read(key: str, size: int, digest: str) -> bytes:
+        data = read(key, size, digest)
+        fetched.set()
+        assert resume.wait(10)
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scenario.storage, "read", slow_read)
+        task = asyncio.create_task(client.get(url, headers=peer))
+        try:
+            assert await asyncio.to_thread(fetched.wait, 5)
+            assert scenario.app.state.engine.pool.checkedout() == 0
+            async with factory.begin() as session:
+                await session.delete(grant)
+        finally:
+            resume.set()
+            result = await task
+    assert result.status_code == 404
+    assert b"hello" not in result.content
+    assert (await client.get(url)).content == b"hello"
+
+
 async def test_delete_while_uploading(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
     client, storage = scenario.client, scenario.storage
     doc = await client.post(path, files=files)
@@ -228,33 +279,73 @@ async def test_delete_while_uploading(scenario: Scenario, monkeypatch: pytest.Mo
     assert not scenario.object_keys()
 
 
+async def test_upload_rechecks_access_after_file_inspection(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = scenario.app.state
+    started, resume = Event(), Event()
+
+    def inspect(name: str, stream: BinaryIO) -> FileInfo:
+        started.set()
+        assert resume.wait(10)
+        return inspect_file(name, stream)
+
+    monkeypatch.setattr("docwatcher.documents.use_cases.inspect_file", inspect)
+    put = Mock(wraps=scenario.storage.put)
+    monkeypatch.setattr(scenario.storage, "put", put)
+    request = asyncio.create_task(scenario.client.post(path, files=files))
+    try:
+        assert await asyncio.to_thread(started.wait, 10)
+        assert state.engine.pool.checkedout() == 0
+        async with state.session_factory.begin() as db:
+            await db.execute(
+                update(Membership)
+                .where(
+                    Membership.tenant_id == UUID(scenario.client.headers["X-Tenant-ID"]),
+                    Membership.user_id == UUID(scenario.client.headers["X-User-ID"]),
+                )
+                .values(blocked=True)
+            )
+    finally:
+        resume.set()
+        response = await request
+    assert response.status_code == 403
+    put.assert_not_called()
+    async with state.session_factory() as db:
+        assert not await db.scalar(
+            select(PendingUpload).where(PendingUpload.bucket == scenario.storage.bucket)
+        )
+
+
 @pytest.mark.parametrize("stage", ["before_commit", "after_commit"])
 async def test_failed_or_unconfirmed_commit(
     scenario: Scenario, stage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    transaction = DocumentService.transaction
-    commits = 0
+    transaction = DocumentAccess.transaction
+    put = Mock(wraps=scenario.storage.put)
+    monkeypatch.setattr(scenario.storage, "put", put)
 
     @asynccontextmanager
-    async def interrupt_finalization(service: DocumentService) -> AsyncIterator[DocumentRepository]:
-        nonlocal commits
-        commits += 1
-        async with transaction(service) as repo:
+    async def interrupt_finalization(
+        service: DocumentAccess, *, write: bool = False
+    ) -> AsyncIterator[DocumentSession]:
+        async with transaction(service, write=write) as repo:
             yield repo
-            if commits == 2 and stage == "before_commit":
+            if put.called and stage == "before_commit":
                 # Fail only at PostgreSQL COMMIT, after a successful PUT and flush.
-                await repo.session.execute(
+                await repo.documents.session.execute(
                     text(
                         "CREATE TEMP TABLE bad_commit (n int UNIQUE DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP"
                     )
                 )
-                await repo.session.execute(text("INSERT INTO bad_commit VALUES (1), (1)"))
-        if commits == 2 and stage == "after_commit":
+                await repo.documents.session.execute(text("INSERT INTO bad_commit VALUES (1), (1)"))
+        if put.called and stage == "after_commit":
             raise ConnectionError("simulated lost response")
 
     with monkeypatch.context() as patch:
-        patch.setattr(DocumentService, "transaction", interrupt_finalization)
+        patch.setattr(DocumentAccess, "transaction", interrupt_finalization)
         response = await scenario.client.post(path, files=files)
+    put.assert_called_once()
     assert response.status_code == 500
     assert scenario.app.state.engine.pool.checkedout() == 0
     expected = 1 if stage == "after_commit" else 0
@@ -267,6 +358,7 @@ async def test_recover_after_failed_cleanup(
 ) -> None:
     storage = scenario.storage
     factory = scenario.app.state.session_factory
+    cleanup = DocumentCleanup(UnitOfWork(factory))
     put = storage.put
 
     def interrupted(key: str, stream: BinaryIO, size: int) -> None:
@@ -279,18 +371,18 @@ async def test_recover_after_failed_cleanup(
         assert (await scenario.client.post(path, files=files)).status_code == 503
 
     assert len(scenario.object_keys()) == 1
-    assert await recover_uploads(factory, storage, apply=True) == 0
+    assert await cleanup.recover_uploads(storage, apply=True) == 0
     async with factory.begin() as session:
         await session.execute(
             update(PendingUpload)
             .where(PendingUpload.bucket == storage.bucket)
             .values(created_at=func.now() - timedelta(hours=2))
         )
-    assert await recover_uploads(factory, storage, apply=False) == 1
+    assert await cleanup.recover_uploads(storage, apply=False) == 1
     assert len(scenario.object_keys()) == 1
-    assert await recover_uploads(factory, storage, apply=True) == 1
+    assert await cleanup.recover_uploads(storage, apply=True) == 1
     assert not scenario.object_keys()
-    assert await recover_uploads(factory, storage, apply=True) == 0
+    assert await cleanup.recover_uploads(storage, apply=True) == 0
 
 
 async def test_parallel_tenant_uploads(scenario: Scenario) -> None:
@@ -349,6 +441,7 @@ async def test_delete_missing_bucket_preserves_metadata(
 async def test_recovery_before_bucket_creation(scenario: Scenario) -> None:
     storage = scenario.storage
     factory = scenario.app.state.session_factory
+    cleanup = DocumentCleanup(UnitOfWork(factory))
     assert not storage.bucket_exists()
     async with factory.begin() as session:
         session.add(
@@ -369,8 +462,8 @@ async def test_recovery_before_bucket_creation(scenario: Scenario) -> None:
     stdout, _ = await asyncio.wait_for(process.communicate(), timeout=30)
     assert process.returncode == 0
     assert b"Stale uploads: 1 (dry run)" in stdout
-    assert await recover_uploads(factory, storage, apply=True) == 1
-    assert await recover_uploads(factory, storage, apply=False) == 0
+    assert await cleanup.recover_uploads(storage, apply=True) == 1
+    assert await cleanup.recover_uploads(storage, apply=False) == 0
     assert not storage.bucket_exists()
 
 
@@ -554,6 +647,50 @@ async def test_worker_lease_fences_abandoned_result(
     assert (await scenario.client.get(url)).json()["versions"][0]["status"] == "chunked"
 
 
+async def test_changed_bucket_preserves_document_and_jobs(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, storage, client = scenario.app.state, scenario.storage, scenario.client
+    created = (await client.post(path, files=files)).raise_for_status().json()
+    doc_id = UUID(created["document_id"])
+    url = f"{path}/{doc_id}"
+
+    async def consume(message: Message) -> None:
+        await process(state.session_factory, storage, state.settings, message)
+
+    assert await publish_batch(state.session_factory, storage.bucket, consume) == 1
+    async with state.session_factory() as db:
+        job = (await db.scalars(select(VectorJob).where(VectorJob.document_id == doc_id))).one()
+        version_id = job.version_id
+        before = (job.run_id, job.bucket, job.available_at)
+        assert before[2] is not None
+        assert await db.get(IngestionEvent, version_id) is None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "bucket", f"other-{uuid4().hex}")
+        read, put = Mock(), Mock()
+        patch.setattr(storage, "read", read)
+        patch.setattr(storage, "put", put)
+        for response in (
+            await client.get(url + "/versions/1/download"),
+            await client.post(url + "/versions", files=files),
+            await client.post(url + "/versions/1/reprocess"),
+            await client.post(url + "/reindex"),
+        ):
+            assert response.status_code == 503
+            assert response.json()["code"] == "storage_unavailable"
+        read.assert_not_called()
+        put.assert_not_called()
+
+    async with state.session_factory() as db:
+        job = (await db.scalars(select(VectorJob).where(VectorJob.document_id == doc_id))).one()
+        assert (job.run_id, job.bucket, job.available_at) == before
+        assert await db.get(IngestionEvent, version_id) is None
+    (version,) = (await client.get(url)).json()["versions"]
+    assert version["status"] == "chunked"
+    assert (await client.get(url + "/versions/1/download")).content == b"hello"
+
+
 async def test_reprocess_version(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
     factory = scenario.app.state.session_factory
     client, storage = scenario.client, scenario.storage
@@ -628,6 +765,132 @@ async def test_reprocess_phase_two_version(scenario: Scenario) -> None:
             select(IngestionEvent).where(IngestionEvent.bucket == scenario.storage.bucket)
         )
         assert event.run_id is not None and not event.dead
+
+
+async def indexed_job(scenario: Scenario, collection: str) -> tuple[tuple[UUID, str], UUID]:
+    """Record a completed generation for reconciliation without running TEI."""
+    state, storage = scenario.app.state, scenario.storage
+    factory = state.session_factory
+    settings = state.settings.model_copy(update={"qdrant_collection": collection})
+    (await scenario.client.post(path, files=files)).raise_for_status()
+
+    async def consume(message: Message) -> None:
+        await process(factory, storage, settings, message)
+
+    assert await publish_batch(factory, storage.bucket, consume) == 1
+    async with factory.begin() as db:
+        job = (await db.scalars(select(VectorJob).where(VectorJob.bucket == storage.bucket))).one()
+        key, original = (job.version_id, job.collection), job.run_id
+        job.available_at = None
+        version = await db.get(DocumentVersion, job.version_id)
+        assert version and version.chunk_count > 0
+        version.status = VersionStatus.INDEXED
+    assert key[1] == collection
+    return key, original
+
+
+async def test_reconcile_requires_confirmed_collection_loss(scenario: Scenario) -> None:
+    import httpx
+
+    state, storage = scenario.app.state, scenario.storage
+    factory = state.session_factory
+    key, original = await indexed_job(scenario, state.settings.qdrant_collection)
+    exists = True
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/points/scroll"):
+            return httpx.Response(200, json={"result": {"points": []}})
+        if request.url.path.endswith("/exists"):
+            return httpx.Response(200, json={"result": {"exists": exists}})
+        assert request.url.path.endswith("/points/count")
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as http:
+        store = Qdrant(http, key[1])
+        with pytest.raises(httpx.HTTPStatusError):
+            await reconcile(state.engine, storage.bucket, store)
+        async with factory() as db:
+            version = await db.get(DocumentVersion, key[0])
+            job = await db.get(VectorJob, key)
+            assert version and version.status == VersionStatus.INDEXED
+            assert job and job.run_id == original and job.available_at is None
+
+        exists = False
+        assert await reconcile(state.engine, storage.bucket, store) == (0, 1)
+        async with factory() as db:
+            version = await db.get(DocumentVersion, key[0])
+            job = await db.get(VectorJob, key)
+            assert version and version.status == VersionStatus.CHUNKED
+            assert job and job.run_id != original and job.available_at is not None
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["missing-points", "newer-run"])
+async def test_retired_collection_outage_does_not_block_repair(
+    scenario: Scenario, replaced: bool
+) -> None:
+    import httpx
+    from prometheus_client import REGISTRY
+
+    state, storage = scenario.app.state, scenario.storage
+    old, active = storage.bucket, storage.bucket + "-new"
+    key, original = await indexed_job(scenario, active)
+    replacement = uuid4()
+    async with state.session_factory.begin() as db:
+        db.add_all(
+            [
+                VectorCollection(collection=c, model=state.settings.model_version)
+                for c in (old, active)
+            ]
+        )
+
+    def errors() -> float:
+        return (
+            REGISTRY.get_sample_value(
+                "docwatcher_vector_reconcile_errors_total", {"stage": "sweep", "target": "retired"}
+            )
+            or 0
+        )
+
+    paths = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        route = request.url.path
+        paths.append(route)
+        if route == f"/collections/{old}/points/scroll":
+            return httpx.Response(503)
+        if route.endswith("/points/scroll"):
+            return httpx.Response(200, json={"result": {"points": []}})
+        assert route == f"/collections/{active}/points/count"
+        if replaced:
+            # A different worker completed while the count request was in flight.
+            async with state.session_factory.begin() as db:
+                current = await db.get(VectorJob, key)
+                assert current
+                current.run_id = replacement
+        return httpx.Response(200, json={"result": {"count": 0}})
+
+    before = errors()
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as http:
+        assert await reconcile(state.engine, storage.bucket, Qdrant(http, active)) == (
+            0,
+            0 if replaced else 1,
+        )
+    assert errors() == before + 1
+    assert f"/collections/{active}/points/scroll" in paths
+    async with state.session_factory() as db:
+        job = await db.get(VectorJob, key)
+        version = await db.get(DocumentVersion, key[0])
+        assert job and version
+        if replaced:
+            assert version.status == VersionStatus.INDEXED
+            assert job.run_id == replacement and job.available_at is None
+        else:
+            assert version.status == VersionStatus.CHUNKED
+            assert job.run_id != original and job.available_at is not None
 
 
 async def test_vector_job_recovery_and_concurrent_delete(scenario: Scenario) -> None:
@@ -871,7 +1134,7 @@ async def test_vector_rag_permissions_and_deletion(
 
     import httpx
 
-    from docwatcher.llm.llama_cpp import LlamaCpp
+    from docwatcher.infrastructure.llama_cpp import LlamaCpp
     from docwatcher.rag.generation import Generator
 
     url, embed, store = vector_document
@@ -955,8 +1218,8 @@ async def test_vector_chat_waits_for_document_writer(
     change: str,
 ) -> None:
     from docwatcher.dto.rag import GeneratedAnswer, Neighbors
+    from docwatcher.dto.search import Passage
     from docwatcher.rag.citations import validate_answer
-    from docwatcher.schemas import Passage
 
     url, embed, store = vector_document
     state = scenario.app.state
@@ -1005,7 +1268,7 @@ async def test_vector_chat_waits_for_document_writer(
                     )
                 )
             else:
-                await repo.reindex(doc.id, bucket, state.settings)
+                await ProcessingService(repo, bucket, state.settings).reindex(doc.id)
             await session.flush()
             writer = await session.scalar(text("select pg_backend_pid()"))
             resume.set()
@@ -1027,3 +1290,40 @@ async def test_vector_chat_waits_for_document_writer(
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_background_deletion_retry(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, storage = scenario.client, scenario.storage
+    factory = scenario.app.state.session_factory
+    cleanup = DocumentCleanup(UnitOfWork(factory))
+    created = await client.post(path, files=files)
+    doc_id = UUID(created.raise_for_status().json()["document_id"])
+
+    async def due() -> None:
+        async with factory.begin() as session:
+            await session.execute(
+                update(Document)
+                .where(Document.id == doc_id)
+                .values(delete_retry_at=func.now() - timedelta(seconds=1))
+            )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "remove", fail)
+        assert (await client.delete(f"{path}/{doc_id}")).status_code == 503
+        await due()
+        assert await cleanup.recover_deletions(storage) == 0
+    assert await cleanup.recover_deletions(storage) == 0
+    assert len(scenario.object_keys()) == 1
+    await due()
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "bucket", f"other-{uuid4().hex}")
+        assert await cleanup.recover_deletions(storage) == 0
+    attempts = await asyncio.gather(
+        cleanup.recover_deletions(storage), cleanup.recover_deletions(storage)
+    )
+    assert sum(attempts) == 1
+    assert not scenario.object_keys()
+    async with factory() as db:
+        assert await db.get(Document, doc_id) is None

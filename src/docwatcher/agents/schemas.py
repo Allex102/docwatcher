@@ -2,7 +2,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from docwatcher.schemas.rag import QueryText
+from docwatcher.dto.search import QueryText
 
 Reference = Annotated[int, Field(ge=1, le=100)]
 

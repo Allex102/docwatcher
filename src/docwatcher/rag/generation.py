@@ -2,10 +2,10 @@ import asyncio
 
 from docwatcher.config import Settings
 from docwatcher.dto.rag import GeneratedAnswer, Neighbors
+from docwatcher.dto.search import Answer, Passage
 from docwatcher.exceptions import LLMUnavailable
+from docwatcher.llm.contracts import Completion, EvidenceSelection
 from docwatcher.llm.provider import LanguageModel, TokenTotals
-from docwatcher.schemas import Answer, Completion, Passage
-from docwatcher.schemas.llm import EvidenceSelection
 
 from .citations import abstain, validate_answer
 from .context import fit_context

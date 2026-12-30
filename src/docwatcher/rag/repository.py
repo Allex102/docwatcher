@@ -4,13 +4,16 @@ from sqlalchemy import ColumnElement, Select, and_, func, select, text, true, tu
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from docwatcher.access.predicates import readable, visible_context
 from docwatcher.config import Settings
 from docwatcher.documents.enums import VersionStatus
 from docwatcher.dto.rag import Neighbors, Result
+from docwatcher.dto.search import Answer, Filters, HistoryItem, Hit, Payload, Question
 from docwatcher.exceptions import ContextChanged, SearchUnavailable
 from docwatcher.models import ChatTurn, Document, DocumentChunk, DocumentVersion, VectorJob
 from docwatcher.models.ingestion import CHUNK_TSVECTOR
-from docwatcher.schemas import Answer, Filters, HistoryItem, Hit, Passage, Payload, Question
+
+from .mappers import map_history, map_result, map_turn
 
 
 class RAGRepository:
@@ -46,9 +49,7 @@ class RAGRepository:
             .join(DocumentVersion, DocumentVersion.document_id == Document.id)
             .join(VectorJob, VectorJob.version_id == DocumentVersion.id)
             .where(
-                Document.tenant_id == self.tenant,
-                Document.owner_id == self.owner,
-                Document.deleting.is_(False),
+                readable(self.tenant, self.owner),
                 Document.id == filters.document_id if filters.document_id else true(),
                 DocumentVersion.tenant_id == self.tenant,
                 DocumentVersion.status == VersionStatus.INDEXED,
@@ -195,27 +196,7 @@ class RAGRepository:
             ):
                 continue
             del by_id[hit.id]
-            url = f"/api/v1/documents/{chunk.document_id}/versions/{chunk.version}/download"
-            results.append(
-                Result(
-                    hit,
-                    Passage(
-                        document_id=chunk.document_id,
-                        version=chunk.version,
-                        filename=name,
-                        chunk_id=chunk.id,
-                        chunk_index=chunk.chunk_index,
-                        page_number=chunk.page_number,
-                        start_offset=chunk.start_offset,
-                        end_offset=chunk.end_offset,
-                        content=chunk.content,
-                        score=hit.score,
-                        score_type=hit.score_type,
-                        download_url=url,
-                    ),
-                    chunk_count=count,
-                )
-            )
+            results.append(map_result(hit, name, chunk, count))
         return results
 
     async def context_neighbors(self, request: Question, results: list[Result]) -> Neighbors:
@@ -248,9 +229,7 @@ class RAGRepository:
             locked = await self.session.scalars(
                 select(Document.id)
                 .where(
-                    Document.tenant_id == self.tenant,
-                    Document.owner_id == self.owner,
-                    Document.deleting.is_(False),
+                    readable(self.tenant, self.owner),
                     Document.id.in_(document_ids),
                 )
                 .order_by(Document.id)
@@ -271,22 +250,18 @@ class RAGRepository:
             current = await self.hydrate(request, [r.hit for r in results])
             if results != current:
                 raise ContextChanged
-        self.session.add(
-            ChatTurn(
-                tenant_id=self.tenant,
-                owner_id=self.owner,
-                question=request.question,
-                documents=sorted(map(str, document_ids)),
-                response=answer.model_dump(mode="json"),
-            )
-        )
+        self.session.add(map_turn(self.tenant, self.owner, request.question, document_ids, answer))
 
     async def history(self, limit: int, offset: int) -> list[HistoryItem]:
         turns = await self.session.scalars(
             select(ChatTurn)
-            .where(ChatTurn.tenant_id == self.tenant, ChatTurn.owner_id == self.owner)
+            .where(
+                ChatTurn.tenant_id == self.tenant,
+                ChatTurn.owner_id == self.owner,
+                visible_context(self.tenant, self.owner),
+            )
             .order_by(ChatTurn.created_at.desc(), ChatTurn.id.desc())
             .limit(limit)
             .offset(offset)
         )
-        return [HistoryItem.model_validate(turn) for turn in turns]
+        return [map_history(turn) for turn in turns]

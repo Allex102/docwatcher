@@ -2,8 +2,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from docwatcher.dto.search import Answer, Hit, Passage
 from docwatcher.llm.provider import Generation, TokenTotals
-from docwatcher.schemas import Answer, Hit, Passage
 
 # Document, version, page and chunk index -> page offset and original text.
 type Neighbors = Mapping[tuple[UUID, int, int | None, int], tuple[int, str]]

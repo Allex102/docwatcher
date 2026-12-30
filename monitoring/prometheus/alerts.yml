@@ -1,0 +1,26 @@
+groups:
+  - name: docwatcher
+    rules:
+      - alert: DocWatcherServiceDown
+        expr: up{job="docwatcher"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: 'Нет метрик от {{ $labels.service }}'
+      - alert: DocWatcherQueueMonitorStale
+        expr: time() - docwatcher_queue_last_update_seconds{service="publisher"} > 120
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: Состояние очередей давно не обновлялось
+      - alert: DocWatcherDeadLetters
+        expr: sum(increase(docwatcher_kafka_published_total{queue="dlq"}[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: В очередь ошибок Kafka поступили сообщения
+      - alert: DocWatcherHttpErrors
+        expr: sum(rate(docwatcher_http_requests_total{status=~"5.."}[5m])) / sum(rate(docwatcher_http_requests_total[5m])) > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Доля ответов HTTP 5xx превышает 5 %

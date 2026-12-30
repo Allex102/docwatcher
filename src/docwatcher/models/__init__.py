@@ -1,3 +1,5 @@
+from .acl import DocumentGrant, Group, GroupMember
+from .auth import AuditEvent, AuthSession, Invitation
 from .base import Base, Record
 from .chat import ChatTurn
 from .documents import Document, DocumentVersion
@@ -6,12 +8,18 @@ from .ingestion import DocumentChunk, IngestionEvent
 from .users import Membership, Tenant, User
 
 __all__ = [
+    "AuditEvent",
+    "AuthSession",
     "Base",
     "ChatTurn",
     "Document",
     "DocumentChunk",
+    "DocumentGrant",
     "DocumentVersion",
+    "Group",
+    "GroupMember",
     "IngestionEvent",
+    "Invitation",
     "Membership",
     "Record",
     "Tenant",

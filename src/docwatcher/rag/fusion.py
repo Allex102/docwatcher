@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from docwatcher.schemas import Hit
+from docwatcher.dto.search import Hit
 
 
 def reciprocal_rank_fusion(*rankings: list[Hit]) -> list[Hit]:
