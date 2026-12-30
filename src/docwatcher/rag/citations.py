@@ -8,11 +8,14 @@ from docwatcher.llm.contracts import Completion
 
 # Prefer dates to decimal numbers. Keep the unit attached to its value so
 # exchanging two amounts or percentages doesn't validate just the digits.
+_NUMBER = r"[+−-]?\d+(?:[ \u00a0\u202f]\d{3}\b)*(?:[.,]\d+)?"
+_SCALE = r"(?:тыс(?:яч(?:а|и|у)?)?|млн|млрд|трлн|(?:миллион|миллиард|триллион)(?:а|ов)?)\b"
+_CURRENCY = r"(?:₽|€|\$|руб(?:ль|ля|лей)?\b|доллар(?:а|ов)?\b|евро\b|usd\b|eur\b|rub\b)"
 _FACT = re.compile(
     r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}"
     r"|\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4})?"
-    r"|(?:[$€₽]\s*)?[+−-]?\d+(?:[ \u00a0\u202f]\d{3}\b)*(?:[.,]\d+)?"
-    r"(?:\s*(?:%|₽|€|\$|руб(?:ль|ля|лей)?\b|доллар(?:а|ов)?\b|евро\b|usd\b|eur\b|rub\b|процент(?:а|ов)?\b))?)",
+    rf"|(?:[$€₽]\s*)?{_NUMBER}"
+    rf"(?:\s*(?:{_SCALE}(?:\.?\s*{_CURRENCY})?|{_CURRENCY}|%|процент(?:а|ов)?\b))?)",
     re.IGNORECASE,
 )
 
@@ -21,8 +24,12 @@ def _normalized(text: str) -> str:
     return normalize("NFKC", text).casefold().replace("−", "-")
 
 
+def _number_key(value: str) -> str:
+    return "".join(value.split()).replace(",", ".").replace("−", "-")
+
+
 def facts(text: str) -> set[str]:
-    return {"".join(m.split()).replace(",", ".") for m in _FACT.findall(_normalized(text))}
+    return {_number_key(m) for m in _FACT.findall(_normalized(text))}
 
 
 def whole_fact_bounds(text: str, start: int, end: int) -> tuple[int, int]:
@@ -61,8 +68,9 @@ def abstain(reason: RefusalReason) -> Answer:
 
 
 _DURATION = re.compile(
-    r"(?<![\d.,])(\d+)\s+(?:(рабоч\w*|календарн\w*)\s+)?"
-    r"(день|дня|дней|час(?:а|ов)?|недел(?:я|и|ь)|месяц(?:а|ев)?|год|года|лет)\b",
+    rf"(?<![\d.,])({_NUMBER})\s*(?:(рабоч\w*|календарн\w*)\s+)?"
+    r"(секунд(?:а|ы|у)?|сек|минут(?:а|ы|у)?|мин|час(?:а|ов)?|ч|сутки|суток|"
+    r"день|дня|дней|недел(?:я|и|ь|ю)|месяц(?:а|ев)?|год|года|лет)\b",
     re.IGNORECASE,
 )
 
@@ -71,8 +79,9 @@ def durations(text: str) -> set[tuple[str, str, str]]:
     result = set()
     for number, qualifier, unit in _DURATION.findall(text.casefold()):
         # A generic duration need not repeat the qualifier. Adding one requires evidence.
-        result.add((number, "", unit))
-        result.add((number, qualifier, unit))
+        value = _number_key(number)
+        result.add((value, "", unit))
+        result.add((value, qualifier, unit))
     return result
 
 
@@ -80,11 +89,11 @@ def _restore_duration_units(text: str, quote: str) -> str:
     """Keep the original distinction between working and calendar days."""
     units: dict[tuple[str, str], set[str]] = {}
     for number, qualifier, unit in _DURATION.findall(quote):
-        units.setdefault((number, unit.casefold()), set()).add(qualifier.casefold())
+        units.setdefault((_number_key(number), unit.casefold()), set()).add(qualifier.casefold())
 
     def restore(match: re.Match[str]) -> str:
         number, qualifier, unit = match.groups()
-        options = units.get((number, unit.casefold()), set())
+        options = units.get((_number_key(number), unit.casefold()), set())
         if not qualifier and len(options) == 1:
             adjective = next(iter(options))
             if re.fullmatch(

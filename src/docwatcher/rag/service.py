@@ -44,9 +44,9 @@ class RetrievalService:
             query = preprocess(query)
             terms = keyword_queries(query) if filters.mode != "semantic" else []
         limit = filters.top_k * 3
-        # Version comparisons filter unusable passages before interleaving and
-        # applying the final top_k. Keep the bounded candidate pool until then.
-        result_limit = limit if version is not None else filters.top_k
+        # Chat needs spare candidates when a passage is discarded during context
+        # checks. Public search returns the first top_k ranked hits as before.
+        result_limit = limit if isinstance(filters, Question) else filters.top_k
 
         async def lexical() -> list[Hit]:
             with measure(timings, "keyword_search_ms"):

@@ -3,7 +3,7 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import httpx
@@ -58,7 +58,9 @@ async def client_db(
         yield api, factory
 
 
-@pytest.mark.parametrize("endpoint", ["documents", "chat/history", "admin/members"])
+@pytest.mark.parametrize(
+    "endpoint", ["documents", "chat/history", "admin/members", "auth/sessions"]
+)
 async def test_pagination_boundaries(
     client_db: tuple[httpx.AsyncClient, Factory], endpoint: str
 ) -> None:
@@ -70,6 +72,36 @@ async def test_pagination_boundaries(
         assert response.json()["code"] == "validation_error"
     last = await api.get(endpoint, headers=headers(owner), params={"offset": 2**63 - 1})
     assert last.raise_for_status().json() == []
+
+
+async def test_active_sessions_paginate_ties(client_db: tuple[httpx.AsyncClient, Factory]) -> None:
+    api, factory = client_db
+    owner = await register(api, f"{uuid4()}@example.org")
+    auth = headers(owner)
+    path = "auth/sessions"
+    (original,) = (await api.get(path, headers=auth)).raise_for_status().json()
+    now = datetime.now(UTC)
+    ids = sorted(uuid4() for _ in range(100))
+    async with factory.begin() as db:
+        for sid in ids:
+            db.add(
+                AuthSession(
+                    id=sid,
+                    tenant_id=owner.tenant_id,
+                    user_id=owner.user_id,
+                    refresh_digest=uuid4().hex,
+                    created_at=now - timedelta(hours=1),
+                    expires_at=now + timedelta(days=1),
+                )
+            )
+    first = (await api.get(path, headers=auth)).raise_for_status().json()
+    last = (await api.get(path + "?offset=100", headers=auth)).raise_for_status().json()
+    assert len(first) == 100 and len(last) == 1
+    assert first[0] == original
+    assert [UUID(row["id"]) for row in first[1:] + last] == ids
+    page = await api.get(path + "?offset=99&limit=1", headers=auth)
+    assert page.raise_for_status().json() == first[-1:]
+    assert (await api.get(path + "?limit=101", headers=auth)).status_code == 422
 
 
 async def test_rotation_and_revocation(client_db: tuple[httpx.AsyncClient, Factory]) -> None:

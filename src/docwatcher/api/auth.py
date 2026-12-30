@@ -15,6 +15,8 @@ from docwatcher.schemas.auth import (
 )
 from docwatcher.schemas.mappers import present, present_list
 
+from .pagination import Limit, Offset
+
 router = APIRouter(
     prefix="/api/v1/auth", tags=["auth"], dependencies=[Depends(limit_auth)], max_body_size=16384
 )
@@ -51,8 +53,8 @@ async def logout(cases: Account) -> None:
 
 
 @router.get("/sessions", response_model=list[SessionInfo])
-async def sessions(cases: Account) -> list[SessionInfo]:
-    return present_list(SessionInfo, await cases.sessions())
+async def sessions(cases: Account, limit: Limit = 100, offset: Offset = 0) -> list[SessionInfo]:
+    return present_list(SessionInfo, await cases.sessions(limit, offset))
 
 
 @router.delete("/sessions/{session_id}", status_code=204)

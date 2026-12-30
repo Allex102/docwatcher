@@ -8,7 +8,7 @@ from langchain_core.tools import StructuredTool
 from docwatcher.dto import Result
 from docwatcher.dto.search import Passage, Question
 from docwatcher.exceptions import ContextChanged, LLMUnavailable
-from docwatcher.rag.context import trim_edges
+from docwatcher.rag.context import passage_neighbors, select_evidence
 from docwatcher.rag.query import comparison_query, preprocess
 
 from .schemas import DocumentArgs, Empty, RelatedArgs, SearchArgs
@@ -93,21 +93,11 @@ class DocumentTools:
         return await self._catalog(document, versions=True)
 
     async def _usable(self, batch: list[Result]) -> list[tuple[Result, Passage]]:
-        # Only usable text can occupy top_k or suppress the fallback. Preserve
-        # original chunks for rehydration and exact boundary checks in generation.
-        usable: list[tuple[Result, Passage]] = []
-        neighbors = {
-            (p.document_id, p.version, p.page_number, p.chunk_index): (p.start_offset, p.content)
-            for p in (r.passage for r in batch)
-        }
+        adjacent = None
         if any(r.chunk_count > 1 for r in batch):
-            neighbors.update(await self.service.context_neighbors(self.request, batch))
-        for result in batch:
-            p = trim_edges(result.passage, neighbors)
-            if p is None or not p.content.strip():
-                continue
-            usable.append((result, p))
-        return usable
+            adjacent = await self.service.context_neighbors(self.request, batch)
+        neighbors = passage_neighbors((r.passage for r in batch), adjacent)
+        return select_evidence(batch, neighbors, self.request.top_k)
 
     async def _record(self, batch: list[Result]) -> Observation:
         usable = await self._usable(batch)

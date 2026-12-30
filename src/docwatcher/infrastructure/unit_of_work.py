@@ -1,7 +1,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 from docwatcher.access.repository import GrantRepository, GroupRepository
 from docwatcher.administration.repository import MembershipRepository, TenantRepository
@@ -9,8 +9,18 @@ from docwatcher.audit.repository import AuditRepository
 from docwatcher.auth.repository import InvitationRepository, SessionRepository, UserRepository
 from docwatcher.config import Settings
 from docwatcher.documents.repository import CleanupRepository, DocumentRepository
+from docwatcher.infrastructure.repository import Repository
 from docwatcher.models import Membership
 from docwatcher.rag.repository import RAGRepository
+
+
+@asynccontextmanager
+async def repository_transaction[T: Repository](
+    bind: AsyncConnection | AsyncEngine, repository: type[T]
+) -> AsyncIterator[T]:
+    """Run one worker step, optionally on the connection holding its advisory lock."""
+    async with AsyncSession(bind, expire_on_commit=False) as db, db.begin():
+        yield repository(db)
 
 
 class Repositories:

@@ -57,7 +57,9 @@ async def test_generation_does_not_authorize_partial_quote_after_overlap(extract
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("fact", ["37", "−12,5%", "25.04.2026", "12 000 рублей", "17 декабря 2026"])
+@pytest.mark.parametrize(
+    "fact", ["37", "−12,5%", "25.04.2026", "12 000 рублей", "17 декабря 2026", "3,5 тыс. рублей"]
+)
 async def test_context_retains_complete_fact_in_either_order(fact: str, reverse: bool) -> None:
     text = "x" * 70 + " " + fact + " остаток"
     passages = chunks(text, 73, 35)

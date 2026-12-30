@@ -25,6 +25,11 @@ embeddings = Counter(
     "docwatcher_embeddings", "New embedding vectors, excluding cache hits", ["kind"]
 )
 jobs = duration("job_duration", "Time per processing attempt", "stage", "result")
+reconcile_errors = Counter(
+    "docwatcher_vector_reconcile_errors",
+    "Failed vector reconciliation operations",
+    ["stage", "target"],
+)
 published = Counter("docwatcher_kafka_published", "Acknowledged Kafka deliveries", ["queue"])
 pending = Gauge("docwatcher_queue_pending", "Outstanding jobs in PostgreSQL", ["queue"])
 queue_updated = Gauge("docwatcher_queue_last_update_seconds", "Last successful queue snapshot")

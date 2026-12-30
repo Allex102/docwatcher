@@ -1,6 +1,7 @@
 import re
+from collections.abc import Iterable
 
-from docwatcher.dto.rag import Neighbors
+from docwatcher.dto.rag import Neighbors, Result
 from docwatcher.dto.search import Passage
 from docwatcher.llm.provider import LanguageModel
 
@@ -58,6 +59,30 @@ def trim_edges(passage: Passage, neighbors: Neighbors) -> Passage | None:
     return _slice(passage, start, end, before=before, after=after)
 
 
+def passage_neighbors(passages: Iterable[Passage], adjacent: Neighbors | None) -> Neighbors:
+    neighbors = {
+        (p.document_id, p.version, p.page_number, p.chunk_index): (p.start_offset, p.content)
+        for p in passages
+    }
+    if adjacent:
+        neighbors.update(adjacent)
+    return neighbors
+
+
+def select_evidence(
+    batch: list[Result], neighbors: Neighbors, limit: int
+) -> list[tuple[Result, Passage]]:
+    # Keep raw results for revalidation, expose only checked text to the planner.
+    selected = []
+    for result in batch:
+        passage = trim_edges(result.passage, neighbors)
+        if passage is not None and passage.content.strip():
+            selected.append((result, passage))
+            if len(selected) == limit:
+                break
+    return selected
+
+
 def uncovered(passage: Passage, selected: list[Passage]) -> Passage | None:
     """Remove overlaps only within a page of the same version, regardless of score order."""
     start, end = passage.start_offset, passage.end_offset
@@ -86,12 +111,7 @@ async def fit_context(
     adjacent: Neighbors | None = None,
 ) -> list[Passage]:
     context: list[Passage] = []
-    neighbors = {
-        (p.document_id, p.version, p.page_number, p.chunk_index): (p.start_offset, p.content)
-        for p in passages
-    }
-    if adjacent:
-        neighbors.update(adjacent)
+    neighbors = passage_neighbors(passages, adjacent)
     for passage in passages:
         whole = trim_edges(passage, neighbors)
         if whole is None:

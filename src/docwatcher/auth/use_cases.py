@@ -148,9 +148,9 @@ class AccountUseCases:
             current.auth_session.revoked_at = datetime.now(UTC)
             tx.audit.by(current.member, "session.logout", current.auth_session.id)
 
-    async def sessions(self) -> list[SessionInfo]:
+    async def sessions(self, limit: int, offset: int) -> list[SessionInfo]:
         async with self.access.account() as (tx, current):
-            return await tx.sessions.active(current.member)
+            return await tx.sessions.active(current.member, limit, offset)
 
     async def revoke_session(self, session_id: UUID) -> None:
         async with self.access.account() as (tx, current):

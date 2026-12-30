@@ -10,6 +10,7 @@ from docwatcher.dto.search import Answer, HistoryItem, Passage, Question, Search
 from docwatcher.exceptions import LLMUnavailable
 
 from .citations import abstain
+from .context import passage_neighbors, select_evidence
 from .generation import Generator
 from .service import RetrievalService
 from .timing import measure
@@ -77,6 +78,10 @@ class RAGUseCases:
         adjacent = None
         if any(r.chunk_count > 1 for r in results):
             adjacent = await self.retrieval.context_neighbors(request, results)
+        if not request.agentic:
+            # Unselected hits may still contain the boundary of a selected fact.
+            adjacent = passage_neighbors((r.passage for r in results), adjacent)
+            results = [r for r, _ in select_evidence(results, adjacent, request.top_k)]
         retrieved = perf_counter()
         generated = await self.generator.generate(
             request.question,

@@ -1,6 +1,6 @@
 [project]
 name = "docwatcher"
-version = "0.5.3"
+version = "0.5.5"
 description = "DocWatcher document search API"
 readme = "README.md"
 authors = [

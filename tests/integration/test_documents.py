@@ -767,15 +767,15 @@ async def test_reprocess_phase_two_version(scenario: Scenario) -> None:
         assert event.run_id is not None and not event.dead
 
 
-async def test_reconcile_requires_confirmed_collection_loss(scenario: Scenario) -> None:
-    import httpx
-
+async def indexed_job(scenario: Scenario, collection: str) -> tuple[tuple[UUID, str], UUID]:
+    """Record a completed generation for reconciliation without running TEI."""
     state, storage = scenario.app.state, scenario.storage
     factory = state.session_factory
+    settings = state.settings.model_copy(update={"qdrant_collection": collection})
     (await scenario.client.post(path, files=files)).raise_for_status()
 
     async def consume(message: Message) -> None:
-        await process(factory, storage, state.settings, message)
+        await process(factory, storage, settings, message)
 
     assert await publish_batch(factory, storage.bucket, consume) == 1
     async with factory.begin() as db:
@@ -785,7 +785,16 @@ async def test_reconcile_requires_confirmed_collection_loss(scenario: Scenario) 
         version = await db.get(DocumentVersion, job.version_id)
         assert version and version.chunk_count > 0
         version.status = VersionStatus.INDEXED
+    assert key[1] == collection
+    return key, original
 
+
+async def test_reconcile_requires_confirmed_collection_loss(scenario: Scenario) -> None:
+    import httpx
+
+    state, storage = scenario.app.state, scenario.storage
+    factory = state.session_factory
+    key, original = await indexed_job(scenario, state.settings.qdrant_collection)
     exists = True
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -815,6 +824,73 @@ async def test_reconcile_requires_confirmed_collection_loss(scenario: Scenario) 
             job = await db.get(VectorJob, key)
             assert version and version.status == VersionStatus.CHUNKED
             assert job and job.run_id != original and job.available_at is not None
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["missing-points", "newer-run"])
+async def test_retired_collection_outage_does_not_block_repair(
+    scenario: Scenario, replaced: bool
+) -> None:
+    import httpx
+    from prometheus_client import REGISTRY
+
+    state, storage = scenario.app.state, scenario.storage
+    old, active = storage.bucket, storage.bucket + "-new"
+    key, original = await indexed_job(scenario, active)
+    replacement = uuid4()
+    async with state.session_factory.begin() as db:
+        db.add_all(
+            [
+                VectorCollection(collection=c, model=state.settings.model_version)
+                for c in (old, active)
+            ]
+        )
+
+    def errors() -> float:
+        return (
+            REGISTRY.get_sample_value(
+                "docwatcher_vector_reconcile_errors_total", {"stage": "sweep", "target": "retired"}
+            )
+            or 0
+        )
+
+    paths = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        route = request.url.path
+        paths.append(route)
+        if route == f"/collections/{old}/points/scroll":
+            return httpx.Response(503)
+        if route.endswith("/points/scroll"):
+            return httpx.Response(200, json={"result": {"points": []}})
+        assert route == f"/collections/{active}/points/count"
+        if replaced:
+            # A different worker completed while the count request was in flight.
+            async with state.session_factory.begin() as db:
+                current = await db.get(VectorJob, key)
+                assert current
+                current.run_id = replacement
+        return httpx.Response(200, json={"result": {"count": 0}})
+
+    before = errors()
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(respond)
+    ) as http:
+        assert await reconcile(state.engine, storage.bucket, Qdrant(http, active)) == (
+            0,
+            0 if replaced else 1,
+        )
+    assert errors() == before + 1
+    assert f"/collections/{active}/points/scroll" in paths
+    async with state.session_factory() as db:
+        job = await db.get(VectorJob, key)
+        version = await db.get(DocumentVersion, key[0])
+        assert job and version
+        if replaced:
+            assert version.status == VersionStatus.INDEXED
+            assert job.run_id == replacement and job.available_at is None
+        else:
+            assert version.status == VersionStatus.CHUNKED
+            assert job.run_id != original and job.available_at is not None
 
 
 async def test_vector_job_recovery_and_concurrent_delete(scenario: Scenario) -> None:

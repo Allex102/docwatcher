@@ -51,7 +51,7 @@ class SessionRepository(Repository):
             query = query.with_for_update().execution_options(populate_existing=True)
         return await self.db.scalar(query)
 
-    async def active(self, member: Membership) -> list[SessionInfo]:
+    async def active(self, member: Membership, limit: int, offset: int) -> list[SessionInfo]:
         rows = await self.db.execute(
             select(AuthSession.id, AuthSession.created_at, AuthSession.expires_at)
             .where(
@@ -60,8 +60,9 @@ class SessionRepository(Repository):
                 AuthSession.revoked_at.is_(None),
                 AuthSession.expires_at > datetime.now(UTC),
             )
-            .order_by(AuthSession.created_at.desc())
-            .limit(100)
+            .order_by(AuthSession.created_at.desc(), AuthSession.id)
+            .limit(limit)
+            .offset(offset)
         )
         return [SessionInfo(*row) for row in rows.tuples()]
 

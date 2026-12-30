@@ -123,6 +123,55 @@ def test_application_and_repositories_do_not_import_http_contracts() -> None:
             assert "transaction" not in methods(tree), path
 
 
+def test_background_tasks_delegate_sql_to_repositories() -> None:
+    # Workers may own transaction lifetimes and keep a connection for advisory
+    # locks. All statements and changes to the identity map belong to repositories.
+    for relative in (
+        "indexing/__main__.py",
+        "indexing/worker.py",
+        "indexing/reconcile.py",
+        "ingestion/outbox.py",
+        "ingestion/pipeline.py",
+        "observability/queues.py",
+    ):
+        path = ROOT / relative
+        tree = ast.parse(path.read_text())
+        for name in imports(path, tree):
+            if name.startswith(("sqlalchemy.", "asyncpg.")):
+                assert name in {
+                    "sqlalchemy.ext.asyncio.AsyncConnection",
+                    "sqlalchemy.ext.asyncio.AsyncEngine",
+                    "sqlalchemy.ext.asyncio.AsyncSession",
+                    "sqlalchemy.ext.asyncio.async_sessionmaker",
+                    "sqlalchemy.ext.asyncio.create_async_engine",
+                    "sqlalchemy.pool.NullPool",
+                }, (path, name)
+        assert not methods(tree) & {
+            "execute",
+            "exec_driver_sql",
+            "scalar",
+            "scalars",
+            "add",
+            "add_all",
+            "flush",
+            "commit",
+            "rollback",
+            "merge",
+        }, path
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                # The entry point reads connection settings when building its engine.
+                if (
+                    node.attr == "db"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "settings"
+                ):
+                    continue
+                assert node.attr not in {"db", "_db", "session", "_session"}, (path, node.lineno)
+                if isinstance(node.value, ast.Name) and node.value.id in {"db", "session", "conn"}:
+                    assert node.attr not in {"get", "delete"}, (path, node.lineno)
+
+
 def test_repositories_do_not_manage_transactions() -> None:
     for path in ROOT.rglob("repository.py"):
         tree = ast.parse(path.read_text())
