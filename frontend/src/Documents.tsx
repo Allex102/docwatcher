@@ -1,8 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { useMutation } from '@tanstack/react-query'
-import { ArrowLeft, Plus, Trash2, Users, UploadCloud } from 'lucide-react'
-import { api, cache, useData, type Schema } from './api'
+import { useMutation, useQuery } from '@tanstack/react-query'
+import {
+  ArrowLeft,
+  FolderInput,
+  FolderPlus,
+  Star,
+  Plus,
+  Trash2,
+  Users,
+  UploadCloud,
+} from 'lucide-react'
+import { api, ApiError, cache, useData, type Schema } from './api'
 import { Chat } from './Chat'
 import { Reader } from './Reader'
 import { CopyText, date, Feedback, FileName, Modal, useAction, useList } from './ui'
@@ -86,9 +95,132 @@ function Upload({ id }: { id?: string }) {
     </div>
   )
 }
-export function Documents({ me }: WithUser) {
-  const { rows, controls } = useList<Schema['Summary']>('/documents')
+type Folder = Schema['Folder']
+
+function LibraryRows({ path, folders }: { path: string; folders: Folder[] }) {
+  const { rows, controls } = useList<Schema['Summary']>(path)
+  const change = useAction()
+  const [moving, setMoving] = useState<Schema['Summary']>()
+  function organize(id: string, data: Schema['PreferenceChange']) {
+    change.mutate(() => api('/documents/' + id + '/preferences', 'PATCH', data), {
+      onSuccess: () => setMoving(undefined),
+    })
+  }
   usePolling(rows.some((d) => processing(d.latest_version)))
+  return (
+    <>
+      {!moving && <Feedback error={change.error} />}
+      <div className="docrow captions">
+        <span>Название</span>
+        <span>Размер</span>
+        <span>Изменён</span>
+        <span>Статус</span>
+      </div>
+      {rows.map((d) => {
+        const v = d.latest_version
+        const folder = folders.find((f) => f.id === d.folder_id)
+        return (
+          <div key={d.id} className="docrow">
+            <Link to={'/documents/' + d.id}>
+              <FileName name={d.title} />
+              {folder && <small className="folder-tag">{folder.name}</small>}
+            </Link>
+            <small>{v && size(v.size_bytes)}</small>
+            <small>{date(v?.created_at ?? d.created_at)}</small>
+            <span>{v && <Status v={v} />}</span>
+            <div className="row library-actions">
+              <button
+                className="icon"
+                title={d.favorite ? 'Убрать из избранного' : 'В избранное'}
+                aria-pressed={d.favorite}
+                disabled={change.isPending}
+                onClick={() => organize(d.id, { favorite: !d.favorite })}
+              >
+                <Star fill={d.favorite ? 'currentColor' : 'none'} />
+              </button>
+              <button
+                className="icon"
+                title="Переместить в папку"
+                disabled={change.isPending}
+                onClick={() => {
+                  change.reset()
+                  setMoving(d)
+                }}
+              >
+                <FolderInput />
+              </button>
+            </div>
+          </div>
+        )
+      })}
+      {controls}
+      {moving && (
+        <Modal title="Переместить в папку" close={() => setMoving(undefined)}>
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault()
+              const value = new FormData(e.currentTarget).get('folder')
+              organize(moving.id, { folder_id: value ? String(value) : null })
+            }}
+          >
+            <FileName name={moving.title} />
+            {folders.length === 0 && <small>Создайте личную папку в разделе «Документы».</small>}
+            <select
+              name="folder"
+              aria-label="Папка назначения"
+              defaultValue={moving.folder_id ?? ''}
+            >
+              <option value="">Без папки</option>
+              {folders.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name}
+                </option>
+              ))}
+            </select>
+            <button className="primary" disabled={change.isPending}>
+              Сохранить
+            </button>
+            <Feedback error={change.error} />
+          </form>
+        </Modal>
+      )}
+    </>
+  )
+}
+
+export function Documents({ me }: WithUser) {
+  const folders = useQuery({
+    queryKey: ['/documents/folders'],
+    queryFn: async ({ signal }) => {
+      const items: Folder[] = []
+      for (;;) {
+        const batch = await api<Folder[]>(
+          '/documents/folders?limit=100&offset=' + items.length,
+          'GET',
+          undefined,
+          signal,
+        )
+        items.push(...batch)
+        if (batch.length < 100) return items
+      }
+    },
+  })
+  const [folder, setFolder] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [favorites, setFavorites] = useState(false)
+  const [title, setTitle] = useState('')
+  const [filter, setFilter] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => setFilter(title.trim()), 250)
+    return () => clearTimeout(timer)
+  }, [title])
+  const action = useAction()
+  const params = new URLSearchParams()
+  if (folder) params.set('folder_id', folder)
+  if (favorites) params.set('favorites', 'true')
+  if (filter) params.set('title', filter)
+  const path = '/documents' + (params.size ? '?' + params : '')
   return (
     <section className="page">
       <div className="bar">
@@ -98,24 +230,89 @@ export function Documents({ me }: WithUser) {
       <p className="muted">
         {me.role === 'viewer' ? 'Доступные для чтения файлы' : 'PDF, DOCX и TXT до 20 МиБ'}
       </p>
-      <div className="docrow captions">
-        <span>Название</span>
-        <span>Размер</span>
-        <span>Изменён</span>
-        <span>Статус</span>
+      <div className="wrap library">
+        <input
+          type="search"
+          aria-label="Поиск по названию"
+          placeholder="Поиск по названию"
+          maxLength={255}
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+        />
+        <button aria-pressed={favorites} onClick={() => setFavorites(!favorites)}>
+          <Star />
+          Избранное
+        </button>
+        <select
+          aria-label="Личная папка"
+          value={folder}
+          onChange={(e) => setFolder(e.target.value)}
+        >
+          <option value="">Все папки</option>
+          {folders.data?.map((f) => (
+            <option key={f.id} value={f.id}>
+              {f.name}
+            </option>
+          ))}
+        </select>
+        <button
+          title="Новая папка"
+          onClick={() => {
+            action.reset()
+            setCreating(true)
+          }}
+        >
+          <FolderPlus />
+        </button>
+        {folder && (
+          <button
+            className="danger"
+            title="Удалить папку"
+            disabled={action.isPending}
+            onClick={() => {
+              if (confirm('Удалить личную папку? Все документы сохранятся.'))
+                action.mutate(() => api('/documents/folders/' + folder, 'DELETE'), {
+                  onSuccess: () => setFolder(''),
+                })
+            }}
+          >
+            <Trash2 />
+          </button>
+        )}
       </div>
-      {rows.map((d) => {
-        const v = d.latest_version
-        return (
-          <Link key={d.id} className="docrow" to={'/documents/' + d.id}>
-            <FileName name={d.title} />
-            <small>{v && size(v.size_bytes)}</small>
-            <small>{date(v?.created_at ?? d.created_at)}</small>
-            {v && <Status v={v} />}
-          </Link>
-        )
-      })}
-      {controls}
+      <Feedback error={folders.error ?? (!creating && action.error)} />
+      {creating && (
+        <Modal title="Новая папка" close={() => setCreating(false)}>
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault()
+              const name = String(new FormData(e.currentTarget).get('name')).trim()
+              if (name)
+                action.mutate(async () => {
+                  const created = await api<Folder>('/documents/folders', 'POST', { name })
+                  setFolder(created.id)
+                  setCreating(false)
+                })
+            }}
+          >
+            <label>
+              Название папки
+              <input name="name" required maxLength={100} pattern=".*\S.*" />
+            </label>
+            <small>Папка видна только вам. Доступ к файлам останется прежним.</small>
+            <button className="primary" disabled={action.isPending}>
+              Создать
+            </button>
+            {action.error instanceof ApiError && action.error.status === 409 ? (
+              <p role="alert">Такое название уже занято</p>
+            ) : (
+              <Feedback error={action.error} />
+            )}
+          </form>
+        </Modal>
+      )}
+      <LibraryRows key={path} path={path} folders={folders.data ?? []} />
     </section>
   )
 }

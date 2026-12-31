@@ -1,16 +1,25 @@
 import asyncio
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, WithJsonSchema
 
 from docwatcher.config import Settings
 from docwatcher.dto.rag import GeneratedAnswer, Neighbors
-from docwatcher.dto.search import Answer, Passage
+from docwatcher.dto.search import Answer, HistoryItem, Passage, QueryText
 from docwatcher.exceptions import LLMUnavailable
 from docwatcher.llm.contracts import Completion, EvidenceSelection
 from docwatcher.llm.provider import LanguageModel, TokenTotals
 
 from .citations import abstain, validate_answer
 from .context import fit_context
-from .prompts import messages, selection_messages
+from .prompts import followup_messages, messages, selection_messages
 from .timing import measure
+
+
+class StandaloneQuestion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Keep the NUL exclusion in server validation, outside llama.cpp's grammar.
+    question: Annotated[QueryText, WithJsonSchema({"type": "string"})]
 
 
 class Generator:
@@ -19,6 +28,23 @@ class Generator:
         self.budget = settings.llm_context_size - settings.llm_max_tokens
         self.timeout = settings.llm_timeout
         self.slot = asyncio.Semaphore(1)
+
+    async def standalone(self, question: str, history: list[HistoryItem]) -> str:
+        try:
+            async with asyncio.timeout(self.timeout), self.slot:
+                while history:
+                    prompt = followup_messages(question, history)
+                    if await self.model.count_tokens(prompt) <= self.budget:
+                        output = await self.model.complete(
+                            prompt, StandaloneQuestion.model_json_schema()
+                        )
+                        if output.finish_reason != "stop":
+                            raise LLMUnavailable
+                        return StandaloneQuestion.model_validate_json(output.content).question
+                    history = history[1:]
+        except (ValueError, TimeoutError) as exc:
+            raise LLMUnavailable from exc
+        return question
 
     async def _review_conflict(
         self,

@@ -27,7 +27,7 @@ import {
 import { cache, signOut, useData, useSession, type Schema } from './api'
 import { Auth } from './Auth'
 import { Brand, Feedback, roles, Theme } from './ui'
-import { Chat, HistoryPage, SearchPage } from './Chat'
+import { Chat, Conversation, HistoryPage, SearchPage } from './Chat'
 import { Documents, DocumentPage } from './Documents'
 import { Admin, SettingsPage, Analytics } from './Admin'
 import './fonts.css'
@@ -102,7 +102,7 @@ function Workspace({ me }: { me: Schema['Profile'] }) {
           <section className="recent">
             <small>Недавние вопросы</small>
             {recent.data.map((h) => (
-              <Link key={h.id} to="/history" state={{ id: h.id }}>
+              <Link key={h.id} to={'/chat/' + h.id}>
                 {h.question}
               </Link>
             ))}
@@ -144,6 +144,7 @@ function Workspace({ me }: { me: Schema['Profile'] }) {
         </header>
         <Routes>
           <Route path="/" element={<Chat key={loc.key} me={me} />} />
+          <Route path="/chat/:id" element={<Conversation key={loc.key} me={me} />} />
           <Route path="/history" element={<HistoryPage key={loc.key} />} />
           <Route path="/search" element={<SearchPage />} />
           <Route path="/documents" element={<Documents me={me} />} />

@@ -500,6 +500,75 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/documents/folders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Личные папки */
+        get: operations["folders_api_v1_documents_folders_get"];
+        put?: never;
+        /** Создать личную папку */
+        post: operations["create_folder_api_v1_documents_folders_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/documents/folders/{folder_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Удалить папку, сохранив документы */
+        delete: operations["delete_folder_api_v1_documents_folders__folder_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/documents/{document_id}/preferences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Переместить документ или изменить избранное */
+        patch: operations["organize_api_v1_documents__document_id__preferences_patch"];
+        trace?: never;
+    };
+    "/api/v1/documents/{document_id}/versions/{version}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Фрагмент извлечённого текста DOCX */
+        get: operations["preview_api_v1_documents__document_id__versions__version__preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/documents/{document_id}": {
         parameters: {
             query?: never;
@@ -604,7 +673,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Получить ответ с цитатами */
+        /**
+         * Получить ответ с цитатами
+         * @description Accept: application/x-ndjson — этапы progress и финальное событие answer или error.
+         */
         post: operations["complete_api_v1_chat_completions_post"];
         delete?: never;
         options?: never;
@@ -621,6 +693,23 @@ export interface paths {
         };
         /** Посмотреть свои вопросы и ответы */
         get: operations["history_api_v1_chat_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/history/{turn_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Восстановить последние 20 сообщений диалога */
+        get: operations["conversation_api_v1_chat_history__turn_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -844,6 +933,10 @@ export interface components {
              */
             created_at: string;
             latest_version: components["schemas"]["Version"] | null;
+            /** Favorite */
+            favorite: boolean;
+            /** Folder Id */
+            folder_id: string | null;
             /** Versions */
             versions: components["schemas"]["Version"][];
         };
@@ -1025,6 +1118,21 @@ export interface components {
             /** Action */
             action: string;
         };
+        /** Folder */
+        Folder: {
+            /** Name */
+            name: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+        };
+        /** FolderName */
+        FolderName: {
+            /** Name */
+            name: string;
+        };
         /** GrantInfo */
         GrantInfo: {
             /**
@@ -1091,6 +1199,8 @@ export interface components {
              * @description Дата и время создания
              */
             created_at: string;
+            /** Reply To */
+            reply_to?: string | null;
             /**
              * Question
              * @description Вопрос пользователя
@@ -1282,6 +1392,13 @@ export interface components {
              */
             content: string;
         };
+        /** PreferenceChange */
+        PreferenceChange: {
+            /** Favorite */
+            favorite?: boolean | null;
+            /** Folder Id */
+            folder_id?: string | null;
+        };
         /** Profile */
         Profile: {
             /**
@@ -1352,6 +1469,11 @@ export interface components {
              * @description Порог косинусного сходства только для векторной части поиска
              */
             min_score?: number | null;
+            /**
+             * Reply To
+             * @description Продолжить свой доступный диалог с указанного ответа
+             */
+            reply_to?: string | null;
             /**
              * Agentic
              * @description Разрешить поиск в несколько шагов
@@ -1489,6 +1611,10 @@ export interface components {
              */
             created_at: string;
             latest_version: components["schemas"]["Version"] | null;
+            /** Favorite */
+            favorite: boolean;
+            /** Folder Id */
+            folder_id: string | null;
         };
         /** TenantInfo */
         TenantInfo: {
@@ -1506,6 +1632,13 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+        };
+        /** TextPreview */
+        TextPreview: {
+            /** Text */
+            text: string;
+            /** Next Offset */
+            next_offset: number | null;
         };
         /** TokenPair */
         TokenPair: {
@@ -2514,6 +2647,9 @@ export interface operations {
             query?: {
                 limit?: number;
                 offset?: number;
+                folder_id?: string | null;
+                favorites?: boolean;
+                title?: string | null;
             };
             header?: {
                 "x-tenant-id"?: string | null;
@@ -2605,6 +2741,182 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Version"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    folders_api_v1_documents_folders_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: {
+                "x-tenant-id"?: string | null;
+                "x-user-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Folder"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_folder_api_v1_documents_folders_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-tenant-id"?: string | null;
+                "x-user-id"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FolderName"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Folder"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_folder_api_v1_documents_folders__folder_id__delete: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-tenant-id"?: string | null;
+                "x-user-id"?: string | null;
+            };
+            path: {
+                folder_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    organize_api_v1_documents__document_id__preferences_patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-tenant-id"?: string | null;
+                "x-user-id"?: string | null;
+            };
+            path: {
+                document_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreferenceChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_api_v1_documents__document_id__versions__version__preview_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+            };
+            header?: {
+                "x-tenant-id"?: string | null;
+                "x-user-id"?: string | null;
+            };
+            path: {
+                document_id: string;
+                version: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TextPreview"];
                 };
             };
             /** @description Validation Error */
@@ -2863,6 +3175,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Answer"];
+                    "application/x-ndjson": unknown;
                 };
             };
             /** @description Validation Error */
@@ -2887,6 +3200,40 @@ export interface operations {
                 "x-user-id"?: string | null;
             };
             path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryItem"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    conversation_api_v1_chat_history__turn_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-tenant-id"?: string | null;
+                "x-user-id"?: string | null;
+            };
+            path: {
+                turn_id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;

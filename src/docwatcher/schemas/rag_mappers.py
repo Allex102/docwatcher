@@ -16,6 +16,7 @@ def history(data: search.HistoryItem) -> HistoryItem:
     return HistoryItem(
         id=data.id,
         created_at=data.created_at,
+        reply_to=data.reply_to,
         question=data.question,
         response=answer(data.response),
     )

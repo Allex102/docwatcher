@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
-import { useMutation } from '@tanstack/react-query'
-import { useLocation, Link } from 'react-router-dom'
+import { useMutation, useQuery } from '@tanstack/react-query'
+import { useParams, Link } from 'react-router-dom'
 import {
   ArrowUp,
   ArrowUpRight,
@@ -12,9 +12,10 @@ import {
   PenLine,
   Search,
   SlidersHorizontal,
+  Square,
   X,
 } from 'lucide-react'
-import { api, cache, type Schema } from './api'
+import { api, ApiError, cache, chatStream, type Schema } from './api'
 import { CopyText, date, Feedback, FileName, Modal, useList } from './ui'
 import { Orb } from './Orb'
 import { Reader } from './Reader'
@@ -128,11 +129,37 @@ const ideas = [
   },
   { title: 'Составить список', text: 'Перечисли ключевые требования к ', Icon: PenLine },
 ]
+type Turn = { id?: string; question: string; response: Schema['Answer'] }
+const stages: Record<string, string> = {
+  memory: 'Уточняю вопрос по истории…',
+  search: 'Ищу подтверждения в документах…',
+  generation: 'Формирую ответ…',
+  validation: 'Проверяю источники и доступ…',
+}
+export function Conversation({ me }: { me: Schema['Profile'] }) {
+  const { id } = useParams()
+  const path = '/chat/history/' + encodeURIComponent(id!)
+  const turns = useQuery({
+    queryKey: [path],
+    queryFn: ({ signal }) => api<Schema['HistoryItem'][]>(path, 'GET', undefined, signal),
+    gcTime: 0,
+    staleTime: 0,
+  })
+  if (turns.isPending || turns.error)
+    return (
+      <section className="page">
+        <Feedback busy={turns.isPending} error={turns.error} />
+      </section>
+    )
+  return <Chat key={id} me={me} history={turns.data} />
+}
 export function Chat({
   me,
   doc,
   compare,
+  history = [],
 }: {
+  history?: Turn[]
   me: Schema['Profile']
   doc?: Schema['Summary']
   compare?: [number, number]
@@ -143,23 +170,50 @@ export function Chat({
   const [picked, setPicked] = useState<Schema['Summary']>()
   const [choosing, setChoosing] = useState(false)
   const target = doc ?? picked
-  const [turns, setTurns] = useState<{ question: string; response: Schema['Answer'] }[]>([])
+  const [turns, setTurns] = useState<Turn[]>(history)
+  const [progress, setProgress] = useState('')
+  const controller = useRef<AbortController | null>(null)
+  useEffect(() => () => controller.current?.abort(), [])
   const last = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (turns.length) last.current?.scrollIntoView({ block: 'start' })
   }, [turns])
   const ask = useMutation({
-    mutationFn: (payload: Schema['Question']) =>
-      api<Schema['Answer']>('/chat/completions', 'POST', payload),
-    onSuccess: (response, payload) => {
-      setTurns((prev) => [...prev, { question: payload.question, response }])
+    mutationFn: (payload: Schema['Question']) => {
+      const abort = new AbortController()
+      controller.current = abort
+      let stage = stages.search
+      setProgress(stage)
+      return chatStream(payload, abort.signal, (name, count) => {
+        if (name === 'delta') setProgress(stage + ' · ' + count)
+        else {
+          stage = stages[name] ?? stages.search
+          setProgress(stage)
+        }
+      })
+    },
+    onError: (error) => {
+      if (error instanceof ApiError && [403, 404, 409].includes(error.status)) {
+        setTurns([])
+        void cache.invalidateQueries({
+          predicate: (q) => String(q.queryKey[0]).startsWith('/chat/history'),
+        })
+      }
+    },
+    onSuccess: (reply, payload) => {
+      setTurns((prev) => [...prev, { question: payload.question, ...reply }])
       setText('')
       void cache.invalidateQueries({
         predicate: (q) => String(q.queryKey[0]).startsWith('/chat/history'),
       })
     },
   })
-  const initial = !doc && ask.isIdle
+  const initial = !doc && !turns.length && !ask.isPending
+  function selectDoc(next?: Schema['Summary']) {
+    setPicked(next)
+    setTurns([])
+    ask.reset()
+  }
   return (
     <section className={doc ? 'embedded' : 'chat ' + (initial ? 'glow' : '')}>
       <div className="desk">
@@ -178,19 +232,35 @@ export function Chat({
           </div>
         ))}
         {ask.isPending && <div className="bubble">{ask.variables.question}</div>}
-        <Feedback busy={ask.isPending} error={ask.error}>
-          Ищу подтверждения в документах…
+        <Feedback busy={ask.isPending} error={ask.error?.name === 'AbortError' ? null : ask.error}>
+          {progress}
         </Feedback>
         {!!turns.length && (
-          <small className="hint">
-            Каждый вопрос обрабатывается отдельно. Укажите все важные детали.
-          </small>
+          <div className="bar hint">
+            <small>
+              {turns.at(-1)?.id
+                ? 'Для уточнений учитываются до трёх последних вопросов и ответов.'
+                : 'Вопросы обрабатываются отдельно.'}
+            </small>
+            <button
+              type="button"
+              className="link"
+              disabled={ask.isPending}
+              onClick={() => selectDoc(picked)}
+            >
+              Новый диалог
+            </button>
+          </div>
         )}
         <form
           className="prompt"
           onSubmit={(e) => {
             e.preventDefault()
-            if (text.trim() && !ask.isPending) ask.mutate(question(text, mode, target?.id, compare))
+            if (text.trim() && !ask.isPending)
+              ask.mutate({
+                ...question(text, mode, target?.id, compare),
+                reply_to: turns.at(-1)?.id,
+              })
           }}
         >
           <textarea
@@ -214,7 +284,7 @@ export function Chat({
                 type="button"
                 className="plain pick"
                 disabled={ask.isPending}
-                onClick={() => (picked ? setPicked(undefined) : setChoosing(true))}
+                onClick={() => (picked ? selectDoc() : setChoosing(true))}
               >
                 {picked ? <X /> : <Paperclip />}
                 <span>{picked?.title ?? 'Все документы'}</span>
@@ -231,13 +301,24 @@ export function Chat({
               <option value="agentic">Agentic RAG</option>
               <option value="extractive">Только цитаты</option>
             </select>
-            <button
-              className="primary send"
-              aria-label="Отправить"
-              disabled={!text.trim() || ask.isPending}
-            >
-              <ArrowUp />
-            </button>
+            {ask.isPending ? (
+              <button
+                type="button"
+                className="primary send"
+                aria-label="Остановить"
+                onClick={() => controller.current?.abort()}
+              >
+                <Square />
+              </button>
+            ) : (
+              <button
+                className="primary send"
+                aria-label="Отправить"
+                disabled={!text.trim() || ask.isPending}
+              >
+                <ArrowUp />
+              </button>
+            )}
           </div>
         </form>
         {initial && (
@@ -262,7 +343,7 @@ export function Chat({
         {choosing && (
           <Picker
             select={(d) => {
-              setPicked(d)
+              selectDoc(d)
               setChoosing(false)
             }}
             close={() => setChoosing(false)}
@@ -274,8 +355,7 @@ export function Chat({
 }
 export function HistoryPage() {
   const { rows, controls } = useList<Schema['HistoryItem']>('/chat/history')
-  const location = useLocation()
-  const [selected, setSelected] = useState<string | undefined>(location.state?.id)
+  const [selected, setSelected] = useState<string>()
   return (
     <section className="page">
       <h1>История запросов</h1>
@@ -288,7 +368,14 @@ export function HistoryPage() {
             <b>{h.question}</b>
             <small>{date(h.created_at)}</small>
           </button>
-          {selected === h.id && <Answer answer={h.response} />}
+          {selected === h.id && (
+            <>
+              <Answer answer={h.response} />
+              <Link className="link" to={'/chat/' + h.id}>
+                Продолжить диалог <ArrowUpRight />
+              </Link>
+            </>
+          )}
         </div>
       ))}
       {controls}

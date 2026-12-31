@@ -92,7 +92,13 @@ async function renew() {
   renewing = { token, pending }
   return pending
 }
-async function request(path: string, method: string, body?: unknown, signal?: AbortSignal) {
+async function request(
+  path: string,
+  method: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  stream = false,
+) {
   const started = generation
   if (!useSession.getState().access) await renew()
   if (started !== generation) throw new ApiError(401)
@@ -104,6 +110,7 @@ async function request(path: string, method: string, body?: unknown, signal?: Ab
       redirect: 'error',
       headers: {
         Authorization: 'Bearer ' + access,
+        ...(stream ? { Accept: 'application/x-ndjson' } : {}),
         ...(body && !(body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body instanceof FormData ? body : JSON.stringify(body),
@@ -153,4 +160,53 @@ export async function download(v: Original) {
   a.download = v.filename
   a.click()
   setTimeout(() => URL.revokeObjectURL(url), 30000)
+}
+
+type Reply = { id?: string; response: Schema['Answer'] }
+
+export async function chatStream(
+  payload: Schema['Question'],
+  signal: AbortSignal,
+  onProgress: (stage: string, count: number) => void,
+): Promise<Reply> {
+  const started = generation
+  const res = await request('/chat/completions', 'POST', payload, signal, true)
+  if (res.headers.get('content-type')?.includes('application/json')) {
+    const response = await res.json()
+    if (started !== generation) throw new ApiError(401)
+    return { response }
+  }
+  if (!res.body) throw new ApiError(502)
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      signal.throwIfAborted()
+      if (started !== generation) throw new ApiError(401)
+      if (done) throw new ApiError(502)
+      buffer += value
+      const lines = buffer.split('\n')
+      buffer = lines.pop()!
+      for (const line of lines) {
+        if (!line.trim()) continue
+        const event = JSON.parse(line)
+        if (event.type === 'error') {
+          if (event.status === 401) signOut()
+          throw new ApiError(event.status, event.request_id)
+        }
+        if (event.type === 'progress') onProgress(event.stage, event.count)
+        else if (
+          event.type === 'answer' &&
+          typeof event.turn_id === 'string' &&
+          typeof event.response?.answer === 'string' &&
+          Array.isArray(event.response.sources)
+        )
+          return { id: event.turn_id, response: event.response }
+        else throw new ApiError(502)
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
 }

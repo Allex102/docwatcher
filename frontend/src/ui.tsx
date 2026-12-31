@@ -119,7 +119,9 @@ export function FileName({ name }: { name: string }) {
 }
 export function useList<T>(path: string) {
   const [page, setPage] = useState(0)
-  const query = useData<T[]>(path + '?limit=20&offset=' + page * 20)
+  const query = useData<T[]>(
+    path + (path.includes('?') ? '&' : '?') + 'limit=20&offset=' + page * 20,
+  )
   const rows = query.error ? [] : (query.data ?? [])
   const controls = (
     <>

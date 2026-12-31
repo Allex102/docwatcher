@@ -24,6 +24,7 @@ class RAGRun:
     ranked: list[Result]
     context: list[Passage]
     included: list[Result]
+    turn_id: UUID | None = None
 
 
 @dataclass

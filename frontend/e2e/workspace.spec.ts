@@ -20,6 +20,18 @@ test('registration, new version, access settings, refresh and logout', async ({ 
   await page.getByLabel('Пароль').fill('Only-for-tests-123!')
   await page.getByText('Создать организацию').click()
   await expect(page.getByText('Что хотите узнать из документов?')).toBeVisible()
+  // The tenant is empty. The real API can stream an abstention without a model.
+  await page.getByLabel('Вопрос', { exact: true }).fill('Нет источников?')
+  const response = page.waitForResponse((r) => r.url().endsWith('/chat/completions'))
+  await page.getByLabel('Отправить').click()
+  expect((await response).headers()['content-type']).toContain('application/x-ndjson')
+  await expect(page.getByText('Недостаточно подтверждённых данных для ответа.')).toBeVisible()
+  await page.getByRole('link', { name: 'История' }).click()
+  await page.getByRole('button', { name: /Нет источников/ }).click()
+  await page.getByText('Продолжить диалог').click()
+  await expect(page.locator('.turn .bubble')).toHaveText('Нет источников?')
+  await page.getByRole('button', { name: 'Новый диалог' }).click()
+  await expect(page.locator('.turn')).toHaveCount(0)
   await page.getByRole('link', { name: 'Документы' }).click()
   const upload = async (text: string) =>
     page
@@ -36,6 +48,29 @@ test('registration, new version, access settings, refresh and logout', async ({ 
   await page.keyboard.press('Escape')
   await page.getByLabel('Сравнить с версией').selectOption('1')
   await expect(page.getByText('Сравнение версий 1 и 2')).toBeVisible()
+  await page.getByRole('link', { name: 'Документы', exact: true }).first().click()
+  await page.getByTitle('В избранное').click()
+  await expect(page.getByTitle('Убрать из избранного')).toBeVisible()
+  await page.getByRole('button', { name: 'Избранное', exact: true }).click()
+  await page.getByTitle('Новая папка').click()
+  await page.getByLabel('Название папки').fill('Работа')
+  await page.getByRole('button', { name: 'Создать', exact: true }).click()
+  await expect(page.getByText('Записей пока нет')).toBeVisible()
+  await page.getByLabel('Личная папка').selectOption('')
+  await page.getByTitle('Переместить в папку').click()
+  await page.getByLabel('Папка назначения').selectOption({ label: 'Работа' })
+  await page.getByText('Сохранить', { exact: true }).click()
+  await expect(page.locator('.folder-tag')).toHaveText('Работа')
+  await page.getByLabel('Личная папка').selectOption({ label: 'Работа' })
+  await page.getByLabel('Поиск по названию').fill('rules')
+  await expect(page.getByRole('link', { name: /rules.txt/ })).toBeVisible()
+  await page.setViewportSize({ width: 375, height: 790 })
+  await fits(page)
+  page.once('dialog', (d) => d.accept())
+  await page.getByTitle('Удалить папку').click()
+  await expect(page.locator('.folder-tag')).toHaveCount(0)
+  await expect(page.getByTitle('Убрать из избранного')).toBeVisible()
+  await page.setViewportSize({ width: 1280, height: 800 })
   await page.getByRole('link', { name: 'Управление' }).click()
   await expect(page.getByText('Владелец').last()).toBeVisible()
   await page.getByRole('button', { name: 'Группы' }).click()
@@ -137,13 +172,11 @@ test('invited reader can open a shared file until access is revoked', async ({ p
   await expect(guest.getByText('Что хотите узнать из документов?')).toBeVisible()
   await expect(guest.getByRole('link', { name: 'Управление' })).toHaveCount(0)
   await page.getByRole('link', { name: 'Документы' }).click()
-  await page
-    .locator('input[type=file]')
-    .setInputFiles({
-      name: 'shared.txt',
-      mimeType: 'text/plain',
-      buffer: Buffer.from('Общий документ'),
-    })
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'shared.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Общий документ'),
+  })
   await expect(page.locator('pre')).toHaveText('Общий документ')
   await page.getByRole('button', { name: 'Доступ', exact: true }).click()
   await page.getByPlaceholder('UUID получателя').fill(reader)
@@ -159,4 +192,54 @@ test('invited reader can open a shared file until access is revoked', async ({ p
   await expect(guest.getByRole('alert')).toContainText('доступ отозван')
   await expect(guest.locator('pre')).toHaveCount(0)
   await guest.close()
+})
+
+test('indexed document, verified streamed citations and a follow-up with real models', async ({
+  page,
+}) => {
+  test.skip(!process.env.LIVE_RAG, 'Requires an isolated full RAG stack including llama.cpp')
+  test.setTimeout(420000)
+  await page.goto('/')
+  await page.getByText('Регистрация').click()
+  await page.getByLabel('Организация').fill('Browser RAG')
+  await page.getByLabel('Электронная почта').fill('rag' + Date.now() + '@example.org')
+  await page.getByLabel('Пароль').fill('Only-for-tests-123!')
+  await page.getByText('Создать организацию').click()
+  await page.getByRole('link', { name: 'Документы' }).click()
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'policy.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from(
+      'В компании Альтаир ежегодный оплачиваемый отпуск составляет 37 календарных дней. Заявление на этот отпуск необходимо подать за 12 дней до его начала.',
+    ),
+  })
+  await expect(page.locator('.status.indexed')).toBeVisible({ timeout: 150000 })
+  let parent: string | undefined
+  for (const [question, expected] of [
+    ['Сколько календарных дней составляет ежегодный оплачиваемый отпуск в компании Альтаир?', '37'],
+    ['За сколько дней до его начала нужно подать заявление?', '12'],
+  ]) {
+    await page.getByLabel('Вопрос', { exact: true }).fill(question)
+    const pending = page.waitForResponse((r) => r.url().endsWith('/chat/completions'), {
+      timeout: 120000,
+    })
+    await page.getByLabel('Отправить').click()
+    const res = await pending
+    expect(res.request().postDataJSON().reply_to).toEqual(parent)
+    const events = (await res.text())
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(events.some((e) => e.stage === 'delta')).toBeTruthy()
+    if (parent) expect(events.some((e) => e.stage === 'memory')).toBeTruthy()
+    const final = events.at(-1)
+    expect(final.type).toBe('answer')
+    expect(
+      final.response.sources.some((s: { quote: string }) => s.quote.includes(expected)),
+    ).toBeTruthy()
+    parent = final.turn_id
+    await expect(page.locator('.answer .prose').last()).toContainText(expected)
+  }
+  await page.locator('.answer').last().locator('.cite').first().click()
+  await expect(page.getByRole('dialog').locator('blockquote')).toContainText('12')
 })

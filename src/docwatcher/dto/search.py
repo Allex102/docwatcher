@@ -148,6 +148,9 @@ class Search(Filters):
 class Question(Filters):
     """Запрос на генерацию ответа по документам."""
 
+    reply_to: UUID | None = Field(
+        default=None, description="Продолжить свой доступный диалог с указанного ответа"
+    )
     agentic: bool = Field(
         default=False, strict=True, description="Разрешить поиск в несколько шагов"
     )
@@ -175,6 +178,7 @@ class HistoryItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     created_at: datetime
+    reply_to: UUID | None = None
     question: str
     response: Answer
 

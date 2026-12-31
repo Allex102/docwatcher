@@ -6,6 +6,7 @@ from .documents import Document, DocumentVersion
 from .evaluation import EvaluationRun
 from .indexing import VectorCollection, VectorJob
 from .ingestion import DocumentChunk, IngestionEvent
+from .library import DocumentFolder, DocumentPreference
 from .users import Membership, Tenant, User
 
 __all__ = [
@@ -15,7 +16,9 @@ __all__ = [
     "ChatTurn",
     "Document",
     "DocumentChunk",
+    "DocumentFolder",
     "DocumentGrant",
+    "DocumentPreference",
     "DocumentVersion",
     "EvaluationRun",
     "Group",

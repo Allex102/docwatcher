@@ -1,6 +1,6 @@
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import ColumnElement, Select, and_, func, select, text, true, tuple_
+from sqlalchemy import ColumnElement, Select, and_, func, literal, select, text, true, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -10,6 +10,7 @@ from docwatcher.documents.enums import VersionStatus
 from docwatcher.dto.rag import Neighbors, Result
 from docwatcher.dto.search import Answer, Filters, HistoryItem, Hit, Payload, Question
 from docwatcher.exceptions import ContextChanged, SearchUnavailable
+from docwatcher.exceptions.auth import NotFound
 from docwatcher.models import ChatTurn, Document, DocumentChunk, DocumentVersion, VectorJob
 from docwatcher.models.ingestion import CHUNK_TSVECTOR
 
@@ -231,9 +232,16 @@ class RAGRepository:
         }
 
     async def validate_context(
-        self, request: Filters, results: list[Result], *, references: dict[UUID, UUID] | None = None
+        self,
+        request: Filters,
+        results: list[Result],
+        *,
+        references: dict[UUID, UUID] | None = None,
+        inherited: set[UUID] | None = None,
     ) -> set[UUID]:
         document_ids = {r.passage.document_id for r in results}
+        if inherited:
+            document_ids.update(inherited)
         if references:
             document_ids.update(references)
         if document_ids:
@@ -263,23 +271,72 @@ class RAGRepository:
             )
             if references and await self.reference_runs(request, set(references)) != references:
                 raise ContextChanged
+            if inherited:
+                # The document lock may have waited for an ACL change. These
+                # ancestors need a fresh snapshot even when retrieval was empty.
+                visible = await self.session.scalars(
+                    select(Document.id).where(
+                        Document.id.in_(inherited), readable(self.tenant, self.owner)
+                    )
+                )
+                if set(visible) != inherited:
+                    raise ContextChanged
             current = await self.hydrate(request, [r.hit for r in results])
             if results != current:
                 raise ContextChanged
         return document_ids
 
-    async def save_turn(self, request: Question, results: list[Result], answer: Answer) -> None:
-        document_ids = await self.validate_context(request, results)
-        self.session.add(map_turn(self.tenant, self.owner, request.question, document_ids, answer))
+    def _visible_turns(self) -> Select[tuple[ChatTurn]]:
+        return select(ChatTurn).where(
+            ChatTurn.tenant_id == self.tenant,
+            ChatTurn.owner_id == self.owner,
+            visible_context(self.tenant, self.owner, ChatTurn.documents),
+        )
+
+    async def conversation(self, turn_id: UUID, limit: int) -> list[HistoryItem]:
+        scope = (ChatTurn.tenant_id == self.tenant, ChatTurn.owner_id == self.owner)
+        chain = (
+            select(ChatTurn.id, ChatTurn.reply_to, literal(1).label("depth"))
+            .where(*scope, ChatTurn.id == turn_id)
+            .cte("chain", recursive=True)
+        )
+        chain = chain.union_all(
+            select(ChatTurn.id, ChatTurn.reply_to, chain.c.depth + 1)
+            .join(chain, ChatTurn.id == chain.c.reply_to)
+            .where(*scope, chain.c.depth < limit)
+        )
+        turns = list(
+            await self.session.scalars(
+                self._visible_turns()
+                .join(chain, ChatTurn.id == chain.c.id)
+                .order_by(chain.c.depth.desc())
+            )
+        )
+        if not turns or turns[-1].id != turn_id:
+            raise NotFound
+        return [map_history(turn) for turn in turns]
+
+    async def save_turn(self, request: Question, results: list[Result], answer: Answer) -> UUID:
+        inherited: set[UUID] = set()
+        if request.reply_to:
+            parent = await self.session.scalar(
+                self._visible_turns().where(ChatTurn.id == request.reply_to)
+            )
+            if parent is None:
+                raise ContextChanged
+            # A follow-up may reveal facts from any ancestor even if retrieval
+            # found no new evidence. Lock the entire union in a single order.
+            inherited.update(map(UUID, parent.documents))
+        document_ids = await self.validate_context(request, results, inherited=inherited)
+        turn = map_turn(self.tenant, self.owner, request.question, document_ids, answer)
+        turn.id = uuid4()
+        turn.reply_to = request.reply_to
+        self.session.add(turn)
+        return turn.id
 
     async def history(self, limit: int, offset: int) -> list[HistoryItem]:
         turns = await self.session.scalars(
-            select(ChatTurn)
-            .where(
-                ChatTurn.tenant_id == self.tenant,
-                ChatTurn.owner_id == self.owner,
-                visible_context(self.tenant, self.owner, ChatTurn.documents),
-            )
+            self._visible_turns()
             .order_by(ChatTurn.created_at.desc(), ChatTurn.id.desc())
             .limit(limit)
             .offset(offset)

@@ -1334,3 +1334,39 @@ async def test_background_deletion_retry(
     assert not scenario.object_keys()
     async with factory() as db:
         assert await db.get(Document, doc_id) is None
+
+
+async def test_docx_preview_offsets_and_access(scenario: Scenario) -> None:
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    state, storage, client = scenario.app.state, scenario.storage, scenario.client
+    data = BytesIO()
+    text = "Срок ежегодного отпуска. " * 1350 + "Конец."
+    with ZipFile(data, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="urn:word"><w:body>'
+            f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>",
+        )
+    upload = await client.post(path, files={"file": ("sample.docx", data.getvalue())})
+    doc_id = upload.raise_for_status().json()["document_id"]
+    preview = f"{path}/{doc_id}/versions/1/preview"
+    assert (await client.get(preview)).status_code == 409
+
+    async def consume(message: Message) -> None:
+        await process(state.session_factory, storage, state.settings, message)
+
+    assert await publish_batch(state.session_factory, storage.bucket, consume) == 1
+    for headers in (scenario.other_headers, scenario.peer_headers):
+        assert (await client.get(preview, headers=headers)).status_code == 404
+    first = (await client.get(preview)).raise_for_status().json()
+    assert first["next_offset"] == 32000
+    second = (
+        (await client.get(preview, params={"offset": first["next_offset"]}))
+        .raise_for_status()
+        .json()
+    )
+    assert second["next_offset"] is None
+    assert (first["text"] + second["text"]).rstrip() == text

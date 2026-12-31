@@ -1,14 +1,25 @@
 from datetime import timedelta
 from uuid import UUID
 
-from sqlalchemy import Select, delete, func, select, update
+from sqlalchemy import Select, and_, delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from docwatcher.access.predicates import readable
 from docwatcher.exceptions import DocumentNotFound
+from docwatcher.exceptions.auth import Conflict, NotFound
 from docwatcher.indexing.repository import VectorJobRepository
 from docwatcher.infrastructure.repository import Repository
-from docwatcher.models import ChatTurn, Document, DocumentVersion, EvaluationRun, IngestionEvent
+from docwatcher.models import (
+    ChatTurn,
+    Document,
+    DocumentChunk,
+    DocumentFolder,
+    DocumentPreference,
+    DocumentVersion,
+    EvaluationRun,
+    IngestionEvent,
+)
 from docwatcher.models.documents import PendingUpload
 
 
@@ -42,8 +53,8 @@ class DocumentRepository:
         return doc
 
     async def list_documents(
-        self, limit: int, offset: int
-    ) -> list[tuple[Document, DocumentVersion | None]]:
+        self, limit: int, offset: int, folder_id: UUID | None, favorites: bool, title: str | None
+    ) -> list[tuple[Document, DocumentVersion | None, DocumentPreference | None]]:
         latest_id = (
             select(DocumentVersion.id)
             .where(
@@ -55,14 +66,128 @@ class DocumentRepository:
             .scalar_subquery()
         )
         query = (
-            select(Document, DocumentVersion)
+            select(Document, DocumentVersion, DocumentPreference)
+            .outerjoin(
+                DocumentPreference,
+                and_(
+                    DocumentPreference.document_id == Document.id,
+                    DocumentPreference.tenant_id == self.tenant,
+                    DocumentPreference.user_id == self.owner,
+                ),
+            )
             .outerjoin(DocumentVersion, DocumentVersion.id == latest_id)
             .where(readable(self.tenant, self.owner))
             .order_by(Document.created_at.desc(), Document.id)
             .limit(limit)
             .offset(offset)
         )
-        return [(doc, version) for doc, version in await self.session.execute(query)]
+        if favorites:
+            query = query.where(DocumentPreference.favorite.is_(True))
+        if folder_id:
+            query = query.where(DocumentPreference.folder_id == folder_id)
+        if title:
+            query = query.where(Document.title.icontains(title, autoescape=True))
+        return list((await self.session.execute(query)).tuples())
+
+    def _folders(self) -> Select[tuple[DocumentFolder]]:
+        return select(DocumentFolder).where(
+            DocumentFolder.tenant_id == self.tenant, DocumentFolder.user_id == self.owner
+        )
+
+    async def folders(self, limit: int, offset: int) -> list[DocumentFolder]:
+        query = (
+            self._folders()
+            .order_by(DocumentFolder.name, DocumentFolder.id)
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(await self.session.scalars(query))
+
+    async def create_folder(self, name: str) -> DocumentFolder:
+        folder = await self.session.scalar(
+            insert(DocumentFolder)
+            .values(tenant_id=self.tenant, user_id=self.owner, name=name)
+            .on_conflict_do_nothing()
+            .returning(DocumentFolder)
+        )
+        if not folder:
+            raise Conflict
+        return folder
+
+    async def _lock_folder(self, folder_id: UUID, *, shared: bool) -> DocumentFolder:
+        folder = await self.session.scalar(
+            self._folders().where(DocumentFolder.id == folder_id).with_for_update(read=shared)
+        )
+        if not folder:
+            raise NotFound
+        return folder
+
+    async def delete_folder(self, folder_id: UUID) -> None:
+        folder = await self._lock_folder(folder_id, shared=False)
+        await self.session.execute(
+            update(DocumentPreference)
+            .where(
+                DocumentPreference.tenant_id == self.tenant,
+                DocumentPreference.user_id == self.owner,
+                DocumentPreference.folder_id == folder_id,
+            )
+            .values(folder_id=None)
+        )
+        await self.session.delete(folder)
+
+    async def preference(self, doc: Document) -> DocumentPreference | None:
+        return await self.session.get(DocumentPreference, (self.tenant, self.owner, doc.id))
+
+    async def change_preference(
+        self, doc_id: UUID, *, favorite: bool | None, move: bool, folder_id: UUID | None
+    ) -> None:
+        doc = await self.session.scalar(
+            select(Document.id)
+            .where(Document.id == doc_id, readable(self.tenant, self.owner))
+            .with_for_update(read=True)
+        )
+        if doc is None:
+            raise DocumentNotFound
+        await self.readable_document(doc_id)
+        values: dict[str, object] = {}
+        if favorite is not None:
+            values["favorite"] = favorite
+        if move:
+            if folder_id:
+                await self._lock_folder(folder_id, shared=True)
+            values["folder_id"] = folder_id
+        stmt = insert(DocumentPreference).values(
+            tenant_id=self.tenant, user_id=self.owner, document_id=doc_id, **values
+        )
+        await self.session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=["tenant_id", "user_id", "document_id"], set_=values
+            )
+        )
+
+    async def preview_chunks(
+        self, version: DocumentVersion, start: int, end: int
+    ) -> list[DocumentChunk]:
+        stmt = (
+            select(DocumentChunk)
+            .where(
+                DocumentChunk.tenant_id == self.tenant,
+                DocumentChunk.document_id == version.document_id,
+                DocumentChunk.version == version.version,
+                DocumentChunk.end_offset > start,
+                DocumentChunk.start_offset < end,
+            )
+            .order_by(DocumentChunk.chunk_index)
+        )
+        return list(await self.session.scalars(stmt))
+
+    async def text_length(self, version: DocumentVersion) -> int:
+        stmt = select(func.max(DocumentChunk.end_offset)).where(
+            DocumentChunk.tenant_id == self.tenant,
+            DocumentChunk.document_id == version.document_id,
+            DocumentChunk.version == version.version,
+        )
+        return await self.session.scalar(stmt) or 0
 
     def _versions(self, doc: Document) -> Select[tuple[DocumentVersion]]:
         return (

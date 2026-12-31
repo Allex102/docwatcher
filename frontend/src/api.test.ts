@@ -57,3 +57,46 @@ it('requests comparison only for a pair of versions in agentic mode', async () =
     rerank: true,
   })
 })
+
+it('handles UTF-8 fragments and progress in the same stream', async () => {
+  const { question } = await import('./Chat')
+  const { chatStream, useSession } = await import('./api')
+  useSession.setState({ access: 'jwt' })
+  const response = { answer: 'Да.', sources: [] }
+  const bytes = new TextEncoder().encode(
+    '{"type":"progress","stage":"generation","count":0}\n' +
+      JSON.stringify({ type: 'answer', turn_id: 't', response }) +
+      '\n',
+  )
+  vi.stubGlobal('fetch', async (_: string, options: RequestInit) => {
+    expect(new Headers(options.headers).get('accept')).toBe('application/x-ndjson')
+    return new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const b of bytes) controller.enqueue(new Uint8Array([b]))
+          controller.close()
+        },
+      }),
+    )
+  })
+  const progress = vi.fn()
+  const result = await chatStream(
+    question('Да?', 'semantic'),
+    new AbortController().signal,
+    progress,
+  )
+  expect(progress).toHaveBeenCalledWith('generation', 0)
+  expect(result).toEqual({ id: 't', response })
+})
+it.each([
+  ['{"type":"progress","stage":"memory"}\n', 502],
+  ['{"type":"error","status":409,"request_id":"r"}\n', 409],
+] as const)('rejects interrupted or failed streams %s', async (body, status) => {
+  const { question } = await import('./Chat')
+  const { chatStream, useSession } = await import('./api')
+  useSession.setState({ access: 'jwt' })
+  vi.stubGlobal('fetch', async () => new Response(body))
+  await expect(
+    chatStream(question('Когда?', 'semantic'), new AbortController().signal, vi.fn()),
+  ).rejects.toMatchObject({ status })
+})

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Download, ZoomIn, ZoomOut } from 'lucide-react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
-import { download, original, type Original } from './api'
+import { api, ApiError, download, original, type Original, type Schema } from './api'
 import { Feedback } from './ui'
 
 function Pdf({ file, start }: { file: Blob; start: number }) {
@@ -91,6 +91,48 @@ function Pdf({ file, start }: { file: Blob; start: number }) {
     </>
   )
 }
+function Docx({ source }: { source: Original }) {
+  const [offset, setOffset] = useState(0)
+  const path =
+    '/documents/' + source.document_id + '/versions/' + source.version + '/preview?offset=' + offset
+  const preview = useQuery({
+    queryKey: [path],
+    queryFn: ({ signal }) => api<Schema['TextPreview']>(path, 'GET', undefined, signal),
+    gcTime: 0,
+  })
+  if (preview.error instanceof ApiError && preview.error.status === 409)
+    return (
+      <p>
+        Текст появится после обработки документа.{' '}
+        <button onClick={() => void preview.refetch()}>Проверить</button>
+      </p>
+    )
+  if (!preview.data || preview.error)
+    return <Feedback busy={preview.isPending} error={preview.error} />
+  const next = preview.data.next_offset
+  return (
+    <>
+      <div className="row tools">
+        <button
+          title="Предыдущий фрагмент"
+          disabled={!offset}
+          onClick={() => setOffset(Math.max(0, offset - 32000))}
+        >
+          <ChevronLeft />
+        </button>
+        <small>Текст DOCX · часть {offset / 32000 + 1}</small>
+        <button
+          title="Следующий фрагмент"
+          disabled={next === null}
+          onClick={() => next !== null && setOffset(next)}
+        >
+          <ChevronRight />
+        </button>
+      </div>
+      <pre key={offset}>{preview.data.text}</pre>
+    </>
+  )
+}
 export function Reader({ source, start = 1 }: { source: Original; start?: number }) {
   const format = source.filename.split('.').pop()?.toLowerCase()
   const file = useQuery({
@@ -116,7 +158,9 @@ export function Reader({ source, start = 1 }: { source: Original; start?: number
       <Feedback busy={file.isLoading} error={file.error ?? save.error} />
       {file.data instanceof Blob && <Pdf file={file.data} start={start} />}
       {typeof file.data === 'string' && <pre>{file.data}</pre>}
-      {format === 'docx' && <p>Для просмотра DOCX скачайте оригинал.</p>}
+      {format === 'docx' && (
+        <Docx source={source} key={source.document_id + ':' + source.version} />
+      )}
     </div>
   )
 }

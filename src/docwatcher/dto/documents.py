@@ -32,8 +32,22 @@ class DocumentSummary:
     title: str
     created_at: datetime
     latest_version: VersionData | None
+    favorite: bool
+    folder_id: UUID | None
 
 
 @dataclass(frozen=True, slots=True)
 class DocumentDetails(DocumentSummary):
     versions: list[VersionData]
+
+
+@dataclass(frozen=True, slots=True)
+class FolderData:
+    id: UUID
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewData:
+    text: str
+    next_offset: int | None
