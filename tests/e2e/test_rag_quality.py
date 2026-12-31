@@ -407,3 +407,70 @@ async def test_jwt_rag_access(live_rag: bool) -> None:
         remaining = (await api.get("chat/history", headers=reader)).raise_for_status().json()
         assert len(remaining) == 2 and all(r["response"]["insufficient_context"] for r in remaining)
         assert all(r["id"] != history[0]["id"] for r in remaining)
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(os.getenv("RUN_LLM_TESTS") != "1", reason="Requires the complete RAG stack")
+async def test_evaluation_dataset(capsys: pytest.CaptureFixture[str]) -> None:
+    """Run the versioned dataset through both public evaluation endpoints."""
+    from docwatcher.evaluation.dto import EvaluationBatch, EvaluationOptions, EvaluationResult
+    from docwatcher.evaluation.metrics import summarize
+    from tests.support.rag_quality import DATASET
+
+    profile = os.getenv("EVALUATION_PROFILE", "semantic")
+    grading = os.getenv("EVALUATION_GRADING", "lexical")
+    assert grading in ("lexical", "llm")
+    assert profile in {"semantic", "advanced", "agentic"}
+    options = EvaluationOptions(
+        mode="semantic" if profile == "semantic" else "hybrid",
+        rerank=profile != "semantic",
+        agentic=profile == "agentic",
+    )
+    ids: dict[str, UUID] = {}
+    reports = []
+    async with authenticated_api(Settings()) as (api, cleanup, _):
+        # Keep the contradictory policy out of all earlier runs.
+        for cases in (CASES[:6], CASES[6:7], CASES[7:]):
+            names = list(
+                dict.fromkeys(name for case in cases for name in case.expected if name not in ids)
+            )
+            for name in names:
+                ids[name] = await upload(api, cleanup, name, DOCUMENTS[name].encode())
+            for name in names:
+                await wait_indexed(api, ids[name])
+            batch = EvaluationBatch(
+                dataset=DATASET.dataset,
+                grading=grading,
+                options=options,
+                cases=[case.bind(ids) for case in cases],
+            )
+            response = await api.post("evaluation/run", json=batch.model_dump(mode="json"))
+            report = EvaluationResult.model_validate(response.raise_for_status().json())
+            assert [c.name for c in report.cases] == [c.name for c in cases]
+            reports.append(report)
+        history = (await api.get("evaluation/results")).raise_for_status().json()
+        assert history == [r.model_dump(mode="json") for r in reversed(reports)]
+        assert (await api.get("chat/history")).raise_for_status().json() == []
+
+    rows = [case for report in reports for case in report.cases]
+    summary = summarize([row.metrics for row in rows])
+    with capsys.disabled():
+        print(f"\n{DATASET.dataset} {profile} grading={grading} K={options.top_k}")
+        for row in rows:
+            print(
+                f"{row.name:12} {row.elapsed_ms:5} ms  grading={row.grading_ms:5} ms  {row.reason or 'answered'}"
+            )
+        print(
+            "  ".join(
+                f"{key}={value:.3f}"
+                for key, value in summary.model_dump().items()
+                if value is not None
+            )
+        )
+    assert summary.recall_at_k == 1 and summary.context_recall == 1
+    assert summary.conflict_accuracy == 1 and summary.refusal_accuracy == 1
+    for row in rows:
+        if row.metrics.refusal_accuracy is None:
+            assert (
+                row.reason is None and row.metrics.faithfulness and row.metrics.answer_relevancy
+            ), row

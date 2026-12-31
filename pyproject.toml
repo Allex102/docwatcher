@@ -1,6 +1,6 @@
 [project]
 name = "docwatcher"
-version = "0.5.5"
+version = "0.6.0"
 description = "DocWatcher document search API"
 readme = "README.md"
 authors = [
@@ -12,7 +12,6 @@ dependencies = [
     "alembic>=1.18.5",
     "argon2-cffi<24",
     "asyncpg>=0.31.0",
-    "black>=26.5.1",
     "boto3>=1.36,<2",
     "defusedxml>=0.7.1",
     "email-validator>=2.3.0",
@@ -21,15 +20,12 @@ dependencies = [
     "langchain-core>=1.2,<2",
     "langgraph>=1.0,<2",
     "langsmith>=0.4,<1",
-    "mypy>=2.3.0",
     "opentelemetry-exporter-otlp-proto-http>=1.38,<2",
     "opentelemetry-sdk>=1.38,<2",
     "passlib>=1.7.4",
-    "pre-commit>=4.6.1",
     "prometheus-client>=0.23.1,<1",
     "pydantic-settings>=2.14.2",
     "pypdf>=6",
-    "pytest-asyncio>=1.4.0",
     "python-dotenv>=1.2.2",
     "python-jose[cryptography]>=3.5.0",
     "python-multipart>=0.0.37",
@@ -39,8 +35,10 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "black>=26.5.1",
     "boto3-stubs[s3]>=1.36,<2",
     "mypy>=2.3.0",
+    "pre-commit>=4.6.1",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "ruff>=0.15.21",

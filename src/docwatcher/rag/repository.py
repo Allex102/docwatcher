@@ -65,6 +65,16 @@ class RAGRepository:
             )
         )
 
+    async def reference_runs(self, filters: Filters, documents: set[UUID]) -> dict[UUID, UUID]:
+        if not documents:
+            return {}
+        stmt = (
+            self._eligible(filters)
+            .with_only_columns(Document.id, VectorJob.run_id)
+            .where(Document.id.in_(documents))
+        )
+        return dict((await self.session.execute(stmt)).tuples().all())
+
     async def eligible_runs(self, filters: Filters, version: int | None = None) -> list[UUID]:
         stmt = self._eligible(filters).with_only_columns(VectorJob.run_id)
         if version is not None:
@@ -220,8 +230,12 @@ class RAGRepository:
             for c in await self.session.scalars(stmt)
         }
 
-    async def save_turn(self, request: Question, results: list[Result], answer: Answer) -> None:
+    async def validate_context(
+        self, request: Filters, results: list[Result], *, references: dict[UUID, UUID] | None = None
+    ) -> set[UUID]:
         document_ids = {r.passage.document_id for r in results}
+        if references:
+            document_ids.update(references)
         if document_ids:
             # At READ COMMITTED a statement that waits on a document lock still
             # sees its original snapshot of the joined versions. Lock first,
@@ -247,9 +261,15 @@ class RAGRepository:
                 .order_by(DocumentVersion.id)
                 .with_for_update(read=True)
             )
+            if references and await self.reference_runs(request, set(references)) != references:
+                raise ContextChanged
             current = await self.hydrate(request, [r.hit for r in results])
             if results != current:
                 raise ContextChanged
+        return document_ids
+
+    async def save_turn(self, request: Question, results: list[Result], answer: Answer) -> None:
+        document_ids = await self.validate_context(request, results)
         self.session.add(map_turn(self.tenant, self.owner, request.question, document_ids, answer))
 
     async def history(self, limit: int, offset: int) -> list[HistoryItem]:
@@ -258,7 +278,7 @@ class RAGRepository:
             .where(
                 ChatTurn.tenant_id == self.tenant,
                 ChatTurn.owner_id == self.owner,
-                visible_context(self.tenant, self.owner),
+                visible_context(self.tenant, self.owner, ChatTurn.documents),
             )
             .order_by(ChatTurn.created_at.desc(), ChatTurn.id.desc())
             .limit(limit)

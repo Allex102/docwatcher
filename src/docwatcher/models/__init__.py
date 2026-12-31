@@ -3,6 +3,7 @@ from .auth import AuditEvent, AuthSession, Invitation
 from .base import Base, Record
 from .chat import ChatTurn
 from .documents import Document, DocumentVersion
+from .evaluation import EvaluationRun
 from .indexing import VectorCollection, VectorJob
 from .ingestion import DocumentChunk, IngestionEvent
 from .users import Membership, Tenant, User
@@ -16,6 +17,7 @@ __all__ = [
     "DocumentChunk",
     "DocumentGrant",
     "DocumentVersion",
+    "EvaluationRun",
     "Group",
     "GroupMember",
     "IngestionEvent",

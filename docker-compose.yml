@@ -175,7 +175,8 @@ services:
     pull_policy: never
     build:
       context: .
-      dockerfile: Dockerfile.dev
+      dockerfile: Dockerfile
+      target: development
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     depends_on:
       seaweedfs:
@@ -204,6 +205,8 @@ services:
         LLM_CONTEXT_SIZE: ${LLM_CONTEXT_SIZE:-4096}
         LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-512}
         RERANKER_URL: http://reranker:80
+        RERANKER_MODEL: ${RERANKER_MODEL:-cross-encoder/mmarco-mMiniLMv2-L12-H384-v1}
+        RERANKER_REVISION: ${RERANKER_REVISION:-main}
         RERANKER_TIMEOUT: ${RERANKER_TIMEOUT:-30}
         RAG_MIN_SCORE: ${RAG_MIN_SCORE:-0.8}
         QDRANT_TIMEOUT: ${QDRANT_TIMEOUT:-30}

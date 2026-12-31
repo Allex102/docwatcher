@@ -8,7 +8,7 @@ from docwatcher.access.predicates import readable
 from docwatcher.exceptions import DocumentNotFound
 from docwatcher.indexing.repository import VectorJobRepository
 from docwatcher.infrastructure.repository import Repository
-from docwatcher.models import ChatTurn, Document, DocumentVersion, IngestionEvent
+from docwatcher.models import ChatTurn, Document, DocumentVersion, EvaluationRun, IngestionEvent
 from docwatcher.models.documents import PendingUpload
 
 
@@ -91,12 +91,13 @@ class DocumentRepository:
 
     async def hide(self, doc: Document) -> None:
         doc.deleting = True
-        await self.session.execute(
-            delete(ChatTurn).where(
-                ChatTurn.tenant_id == self.tenant,
-                ChatTurn.documents.contains([str(doc.id)]),
+        for model in (ChatTurn, EvaluationRun):
+            await self.session.execute(
+                delete(model).where(
+                    model.tenant_id == self.tenant,
+                    model.documents.contains([str(doc.id)]),
+                )
             )
-        )
 
     async def event(self, version_id: UUID) -> IngestionEvent | None:
         return await self.session.get(IngestionEvent, version_id)

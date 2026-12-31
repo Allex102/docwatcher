@@ -5,6 +5,7 @@ from docwatcher.api.acl import router as acl_router
 from docwatcher.api.admin import router as admin_router
 from docwatcher.api.auth import router as auth_router
 from docwatcher.api.documents import router as documents_router
+from docwatcher.api.evaluation import router as evaluation_router
 from docwatcher.api.groups import router as groups_router
 from docwatcher.api.health import router as health_router
 from docwatcher.api.rag import router as rag_router
@@ -32,6 +33,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(documents_router)
 
     app.include_router(rag_router)
+    app.include_router(evaluation_router)
 
     return app
 
