@@ -3,11 +3,14 @@ import json
 import logging
 from dataclasses import dataclass
 from time import perf_counter
+from uuid import UUID
 
 from docwatcher.agents.enums import StopReason
 from docwatcher.agents.metrics import AgentRun
+from docwatcher.dto.rag import RAGRun
 from docwatcher.dto.search import Answer, HistoryItem, Passage, Question, Search
 from docwatcher.exceptions import LLMUnavailable
+from docwatcher.llm.progress import notify
 
 from .citations import abstain
 from .context import passage_neighbors, select_evidence
@@ -43,10 +46,12 @@ class RAGUseCases:
         return [r.passage for r in results]
 
     async def answer(self, request: Question) -> Answer:
+        return (await self.run(request, save_history=True)).answer
+
+    async def run(self, request: Question, *, save_history: bool) -> RAGRun:
         run = AgentRun()
         if not request.agentic:
-            await self.retrieval.check_access("chat")
-            return await self._answer(request, run)
+            return await self._answer(request, run, save_history)
         # Include HTTP setup and the first membership check in the same budget.
         remaining: float = self.generator.timeout
         if self.request_started is not None:
@@ -55,7 +60,7 @@ class RAGUseCases:
             deadline = asyncio.timeout(remaining)
             try:
                 async with deadline:
-                    return await self._answer(request, run)
+                    return await self._answer(request, run, save_history)
             except TimeoutError:
                 if not deadline.expired():
                     raise
@@ -63,18 +68,28 @@ class RAGUseCases:
         logger.warning(json.dumps({"event": "rag_agent_timeout", **run.fields()}))
         raise LLMUnavailable
 
-    async def _answer(self, request: Question, run: AgentRun) -> Answer:
+    async def _answer(self, request: Question, run: AgentRun, save_history: bool) -> RAGRun:
         started = self.request_started if self.request_started is not None else perf_counter()
         timings: dict[str, float] = {}
+        await self.retrieval.check_access("chat")
+        original = request
+        if request.reply_to:
+            notify("memory")
+            with measure(timings, "memory_ms"):
+                history = await self.conversation(request.reply_to, limit=3)
+                question = await self.generator.standalone(request.question, history)
+                request = request.model_copy(update={"question": question})
+        notify("search")
         if request.agentic:
             from docwatcher.agents.graph import retrieve as agent_retrieve
 
             with measure(timings, "agent_ms"):
                 results = await agent_retrieve(
-                    self.retrieval, self.generator, request, timings, run
+                    self.retrieval, self.generator, request, timings, run, access_checked=True
                 )
         else:
             results = await self.retrieval.retrieve(request.question, request, timings)
+        ranked = results[: request.top_k]
         adjacent = None
         if any(r.chunk_count > 1 for r in results):
             adjacent = await self.retrieval.context_neighbors(request, results)
@@ -83,6 +98,7 @@ class RAGUseCases:
             adjacent = passage_neighbors((r.passage for r in results), adjacent)
             results = [r for r, _ in select_evidence(results, adjacent, request.top_k)]
         retrieved = perf_counter()
+        notify("generation")
         generated = await self.generator.generate(
             request.question,
             [r.passage for r in results],
@@ -99,17 +115,17 @@ class RAGUseCases:
         finished = perf_counter()
         # Compare the original chunks, even when only a slice fit the prompt.
         included = {p.chunk_id for p in generated.context}
-        async with self.retrieval.transaction() as repo:
-            await repo.save_turn(
-                request,
-                [r for r in results if r.passage.chunk_id in included],
-                generated.answer,
-            )
+        evidence = [r for r in results if r.passage.chunk_id in included]
+        notify("validation")
+        turn_id = None
+        if save_history:
+            async with self.retrieval.transaction() as repo:
+                turn_id = await repo.save_turn(original, evidence, generated.answer)
         usage = generated.generation
         logger.info(
             json.dumps(
                 {
-                    "event": "rag_completed",
+                    "event": "rag_completed" if save_history else "evaluation_case_completed",
                     **timings,
                     "mode": request.mode,
                     "rerank": request.rerank,
@@ -135,8 +151,12 @@ class RAGUseCases:
                 }
             )
         )
-        return generated.answer
+        return RAGRun(generated.answer, ranked, generated.context, evidence, turn_id)
 
     async def history(self, limit: int, offset: int) -> list[HistoryItem]:
         async with self.retrieval.transaction() as repo:
             return await repo.history(limit, offset)
+
+    async def conversation(self, turn_id: UUID, limit: int = 20) -> list[HistoryItem]:
+        async with self.retrieval.transaction() as repo:
+            return await repo.conversation(turn_id, limit)

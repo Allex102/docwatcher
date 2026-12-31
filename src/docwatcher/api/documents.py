@@ -2,13 +2,19 @@ from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Response, UploadFile
+from fastapi import APIRouter, Depends, Path, Query, Response, UploadFile
 
 from docwatcher.dependencies import get_document_service
 from docwatcher.documents.enums import ValidationSize
 from docwatcher.documents.use_cases import DocumentUseCases
 from docwatcher.schemas import Details, Summary, Version
-from docwatcher.schemas.documents import ReindexResult
+from docwatcher.schemas.documents import (
+    Folder,
+    FolderName,
+    PreferenceChange,
+    ReindexResult,
+    TextPreview,
+)
 from docwatcher.schemas.mappers import present, present_list
 
 from .pagination import Limit, Offset
@@ -48,8 +54,58 @@ async def add_version(document_id: UUID, file: UploadFile, service: Service) -> 
     summary="Получить список документов",
     description="Возвращает свои и доступные для чтения документы от новых к старым.",
 )
-async def documents(service: Service, limit: Limit = 20, offset: Offset = 0) -> list[Summary]:
-    return present_list(Summary, await service.list_documents(limit, offset))
+async def documents(
+    service: Service,
+    limit: Limit = 20,
+    offset: Offset = 0,
+    folder_id: UUID | None = None,
+    favorites: bool = False,
+    title: Annotated[str | None, Query(max_length=255, pattern=r"^[^\x00]+$")] = None,
+) -> list[Summary]:
+    return present_list(
+        Summary, await service.list_documents(limit, offset, folder_id, favorites, title)
+    )
+
+
+@router.get("/folders", summary="Личные папки")
+async def folders(service: Service, limit: Limit = 100, offset: Offset = 0) -> list[Folder]:
+    return present_list(Folder, await service.folders(limit, offset))
+
+
+@router.post("/folders", status_code=201, summary="Создать личную папку")
+async def create_folder(data: FolderName, service: Service) -> Folder:
+    return present(Folder, await service.create_folder(data.name))
+
+
+@router.delete("/folders/{folder_id}", status_code=204, summary="Удалить папку, сохранив документы")
+async def delete_folder(folder_id: UUID, service: Service) -> None:
+    await service.delete_folder(folder_id)
+
+
+@router.patch(
+    "/{document_id}/preferences",
+    status_code=204,
+    summary="Переместить документ или изменить избранное",
+)
+async def organize(document_id: UUID, data: PreferenceChange, service: Service) -> None:
+    await service.organize(
+        document_id,
+        favorite=data.favorite,
+        move="folder_id" in data.model_fields_set,
+        folder_id=data.folder_id,
+    )
+
+
+@router.get(
+    "/{document_id}/versions/{version}/preview", summary="Фрагмент извлечённого текста DOCX"
+)
+async def preview(
+    document_id: UUID,
+    version: Annotated[int, Path(ge=1, le=2147483647)],
+    service: Service,
+    offset: Offset = 0,
+) -> TextPreview:
+    return present(TextPreview, await service.preview(document_id, version, offset))
 
 
 @router.get(

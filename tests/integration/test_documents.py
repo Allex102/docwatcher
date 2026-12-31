@@ -157,13 +157,17 @@ async def test_documents(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) ->
     assert data["content_hash"] == sha256(b"hello").hexdigest()
     assert data["status"] == "uploaded" and "object_key" not in data
     url = path + "/" + data["document_id"]
-    assert (await client.get(path)).json()[0]["id"] == data["document_id"]
+    (listed,) = (await client.get(path)).json()
+    assert listed["id"] == data["document_id"]
+    assert listed["latest_version"] == data
     assert (await client.get(url, headers=scenario.other_headers)).status_code == 404
     assert (await client.delete(url, headers=scenario.other_headers)).status_code == 404
     results = await asyncio.gather(
         *(client.post(url + "/versions", files=files) for _ in range(10))
     )
     assert all(r.status_code == 201 for r in results)
+    (listed,) = (await client.get(path)).json()
+    assert listed["latest_version"]["version"] == 11
     assert sorted(r.json()["version"] for r in results) == list(range(2, 12))
     assert [v["version"] for v in (await client.get(url)).json()["versions"]] == list(
         range(11, 0, -1)
@@ -1270,17 +1274,20 @@ async def test_vector_chat_waits_for_document_writer(
             else:
                 await ProcessingService(repo, bucket, state.settings).reindex(doc.id)
             await session.flush()
-            writer = await session.scalar(text("select pg_backend_pid()"))
             resume.set()
-            # Commit only after PostgreSQL confirms the answer is blocked on this transaction.
-            async with asyncio.timeout(10), state.engine.connect() as conn:
-                while not await conn.scalar(
+            # pg_stat_activity can cache the backend list before chat connects.
+            # Poll live lock requests from the writer itself, without a third connection.
+            async with asyncio.timeout(10):
+                while not await session.scalar(
                     text(
-                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid)))"
-                    ),
-                    {"pid": writer},
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                        "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                    )
                 ):
-                    assert not task.done()
+                    if task.done():
+                        pytest.fail(
+                            f"Chat finished before writer commit: {task.result().status_code}"
+                        )
                     await asyncio.sleep(0.02)
         response = await asyncio.wait_for(task, 10)
         assert response.status_code == 409 and response.json()["code"] == "context_changed"
@@ -1327,3 +1334,39 @@ async def test_background_deletion_retry(
     assert not scenario.object_keys()
     async with factory() as db:
         assert await db.get(Document, doc_id) is None
+
+
+async def test_docx_preview_offsets_and_access(scenario: Scenario) -> None:
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    state, storage, client = scenario.app.state, scenario.storage, scenario.client
+    data = BytesIO()
+    text = "Срок ежегодного отпуска. " * 1350 + "Конец."
+    with ZipFile(data, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="urn:word"><w:body>'
+            f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>",
+        )
+    upload = await client.post(path, files={"file": ("sample.docx", data.getvalue())})
+    doc_id = upload.raise_for_status().json()["document_id"]
+    preview = f"{path}/{doc_id}/versions/1/preview"
+    assert (await client.get(preview)).status_code == 409
+
+    async def consume(message: Message) -> None:
+        await process(state.session_factory, storage, state.settings, message)
+
+    assert await publish_batch(state.session_factory, storage.bucket, consume) == 1
+    for headers in (scenario.other_headers, scenario.peer_headers):
+        assert (await client.get(preview, headers=headers)).status_code == 404
+    first = (await client.get(preview)).raise_for_status().json()
+    assert first["next_offset"] == 32000
+    second = (
+        (await client.get(preview, params={"offset": first["next_offset"]}))
+        .raise_for_status()
+        .json()
+    )
+    assert second["next_offset"] is None
+    assert (first["text"] + second["text"]).rstrip() == text

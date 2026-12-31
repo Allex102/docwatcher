@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     llm_context_size: int = Field(default=4096, ge=1024, le=131072)
     llm_max_tokens: PositiveInt = 512
     reranker_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8082")
+    reranker_model: NonEmpty = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+    reranker_revision: NonEmpty = "main"
     reranker_timeout: int = Field(default=30, ge=1, le=300)
     rag_min_score: float = Field(default=0.8, ge=-1, le=1)
     ingestion_timeout: int = Field(default=120, ge=1, le=1800)

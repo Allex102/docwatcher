@@ -1,8 +1,9 @@
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, Uuid, and_, func, or_, select
+from sqlalchemy.orm import InstrumentedAttribute
 
-from docwatcher.models import ChatTurn, Document, DocumentGrant, GroupMember
+from docwatcher.models import Document, DocumentGrant, GroupMember
 
 
 def readable(tenant: UUID, user: UUID) -> ColumnElement[bool]:
@@ -21,10 +22,12 @@ def readable(tenant: UUID, user: UUID) -> ColumnElement[bool]:
     )
 
 
-def visible_context(tenant: UUID, user: UUID) -> ColumnElement[bool]:
-    # Apply before pagination. A turn is visible only while every document that
-    # reached the generator is readable, including sources omitted from citations.
-    sources = func.jsonb_array_elements_text(ChatTurn.documents).table_valued("value")
+def visible_context(
+    tenant: UUID, user: UUID, documents: InstrumentedAttribute[list[str]]
+) -> ColumnElement[bool]:
+    # Apply before pagination. Hide the entire turn or report if any
+    # of its documents is no longer readable, including uncited sources.
+    sources = func.jsonb_array_elements_text(documents).table_valued("value")
     allowed = select(Document.id).where(
         Document.id == sources.c.value.cast(Uuid), readable(tenant, user)
     )

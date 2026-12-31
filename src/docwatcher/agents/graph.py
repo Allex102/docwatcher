@@ -43,9 +43,12 @@ async def retrieve(
     request: Question,
     timings: dict[str, float],
     run: AgentRun,
+    *,
+    access_checked: bool = False,
 ) -> list[Result]:
     # Verify membership and quota before preparing tools or sending anything to the planner.
-    await service.check_access("chat")
+    if not access_checked:
+        await service.check_access("chat")
     tools = DocumentTools(service, request, timings)
     registry = tools.registry()
     schemas = [convert_to_openai_tool(tool) for tool in registry.values()]

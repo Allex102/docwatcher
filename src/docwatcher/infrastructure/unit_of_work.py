@@ -9,6 +9,7 @@ from docwatcher.audit.repository import AuditRepository
 from docwatcher.auth.repository import InvitationRepository, SessionRepository, UserRepository
 from docwatcher.config import Settings
 from docwatcher.documents.repository import CleanupRepository, DocumentRepository
+from docwatcher.evaluation.repository import EvaluationRepository
 from docwatcher.infrastructure.repository import Repository
 from docwatcher.models import Membership
 from docwatcher.rag.repository import RAGRepository
@@ -37,6 +38,7 @@ class Repositories:
         self.grants = GrantRepository(db)
         self.audit = AuditRepository(db)
         self.cleanup = CleanupRepository(db)
+        self.evaluations = EvaluationRepository(db)
 
     def rag(self, actor: Membership, settings: Settings) -> RAGRepository:
         return RAGRepository(self._db, settings, actor.tenant_id, actor.user_id)
