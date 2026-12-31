@@ -4,7 +4,7 @@ import re
 from unicodedata import normalize
 
 from docwatcher.dto.search import Answer, Citation, CitationIssue, Passage, RefusalReason
-from docwatcher.llm.contracts import Completion
+from docwatcher.llm.contracts import Claim, Completion, SentenceSelection
 
 # Prefer dates to decimal numbers. Keep the unit attached to its value so
 # exchanging two amounts or percentages doesn't validate just the digits.
@@ -119,6 +119,37 @@ def _restore_duration_units(text: str, quote: str) -> str:
         return match.group()
 
     return _DURATION.sub(restore, text)
+
+
+def sentence_choices(context: list[Passage]) -> list[Claim]:
+    """Build a bounded menu from approved text only. Never truncate a long sentence."""
+    choices: list[Claim] = []
+    for source, passage in enumerate(context, 1):
+        for part in re.split(r"[\r\n]+|(?<=[.!?])\s+(?=[А-ЯЁA-Z])", passage.content):
+            if not (quote := part.strip()):
+                continue
+            if len(choices) >= 128:
+                return []
+            try:
+                choices.append(Claim(source=source, quote=quote, text=quote))
+            except ValueError:
+                # The ordinary retry can still quote a shorter span of this passage.
+                return []
+    return choices
+
+
+def selected_answer(raw: str, choices: list[Claim], context: list[Passage]) -> Answer:
+    """Only complete, server-owned excerpts may enter the response on this retry."""
+    try:
+        ids = SentenceSelection.model_validate_json(raw).ids
+    except ValueError:
+        return abstain("invalid_response")
+    if len(set(ids)) != len(ids):
+        return abstain("invalid_response")
+    if any(i < 1 or i > len(choices) for i in ids):
+        return abstain("invalid_citation", "source_out_of_range")
+    completion = Completion(claims=[choices[i - 1] for i in ids], has_conflict=False)
+    return validate_answer(completion.model_dump_json(), context, extractive=True)
 
 
 def validate_answer(raw: str, context: list[Passage], *, extractive: bool = False) -> Answer:

@@ -18,6 +18,7 @@ from tests.support.rag_upload import upload, wait_indexed
 
 ARCHIVE = os.getenv("SEVERNY_VECTOR_ZIP")
 pytestmark = pytest.mark.skipif(not ARCHIVE, reason="Set SEVERNY_VECTOR_ZIP to the 100 DOCX corpus")
+CHECKED_DOCUMENTS = (1, 11, 44, 94)
 type Corpus = dict[int, tuple[str, bytes, str]]
 
 
@@ -58,13 +59,16 @@ async def test_severny_corpus(documents: Corpus) -> None:
     # The test makes at least 300 requests including teardown, plus indexing polls.
     config = config.model_copy(update={"api_requests_per_minute": 1500})
     async with authenticated_api(config) as (api, cleanup, _):
+        quick = os.getenv("SEVERNY_QUICK") == "1"
         ids = {
-            i: await upload(api, cleanup, name, data) for i, (name, data, _) in documents.items()
+            i: await upload(api, cleanup, name, data)
+            for i, (name, data, _) in documents.items()
+            if not quick or i in CHECKED_DOCUMENTS
         }
         for doc in ids.values():
             await wait_indexed(api, doc)
         print(f"Indexed {len(ids)} DOCX")
-        for number in (1, 11, 44, 94):
+        for number in CHECKED_DOCUMENTS:
             query = documents[number][2].splitlines()[2]
             response = await api.post(
                 "/search", json={"document_id": str(ids[number]), "query": query, "min_score": -1}
@@ -91,7 +95,9 @@ async def test_severny_corpus(documents: Corpus) -> None:
             (1, "Каковы фактические расходы по отчёту?", "85 000 рублей", False),
             (11, "Какой предельный объём расходов установлен приказом?", "96 000 рублей", False),
         ]
+        failures = []
         for number, question, fact, summary in cases:
+            case = f"СВ-{number:03} summary={summary}"
             result = await api.post(
                 "/chat/completions",
                 json={
@@ -104,12 +110,21 @@ async def test_severny_corpus(documents: Corpus) -> None:
                 },
             )
             answer = Answer.model_validate(result.raise_for_status().json())
-            assert not answer.insufficient_context and not answer.has_conflict, (number, answer)
-            assert answer.sources and all(
+            if answer.insufficient_context or answer.has_conflict:
+                failures.append(
+                    f"{case} reason={answer.reason} citation_issue={answer.citation_issue} conflict={answer.has_conflict}"
+                )
+                continue
+            if not answer.sources or not all(
                 s.document_id == ids[number]
                 and s.score_type == "document"
                 and s.quote in documents[number][2]
                 for s in answer.sources
-            ), (number, answer)
-            assert any(fact in s.quote for s in answer.sources), (number, answer)
-            print(f"СВ-{number:03} summary={summary} citations={len(answer.sources)} OK")
+            ):
+                failures.append(f"{case} incorrect_source")
+                continue
+            if not any(fact in s.quote for s in answer.sources):
+                failures.append(f"{case} missing_fact={fact}")
+                continue
+            print(f"{case} citations={len(answer.sources)} OK")
+        assert not failures, failures

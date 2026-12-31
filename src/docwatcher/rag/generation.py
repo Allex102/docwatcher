@@ -7,13 +7,13 @@ from docwatcher.config import Settings
 from docwatcher.dto.rag import GeneratedAnswer, Neighbors
 from docwatcher.dto.search import Answer, HistoryItem, Passage, QueryText
 from docwatcher.exceptions import LLMUnavailable
-from docwatcher.llm.contracts import Completion, EvidenceSelection
+from docwatcher.llm.contracts import Claim, Completion, EvidenceSelection, SentenceSelection
 from docwatcher.llm.progress import notify
 from docwatcher.llm.provider import LanguageModel, TokenTotals
 
-from .citations import abstain, validate_answer
+from .citations import abstain, selected_answer, sentence_choices, validate_answer
 from .context import document_context, fit_context
-from .prompts import followup_messages, messages, selection_messages
+from .prompts import followup_messages, messages, selection_messages, sentence_messages
 from .timing import measure
 
 
@@ -125,26 +125,36 @@ class Generator:
                 if not context:
                     return GeneratedAnswer(abstain("context_limit"), [])
                 prompt = messages(question, context, summarize=summarize)
+                schema = Completion.model_json_schema()
+                choices: list[Claim] = []
                 with measure(timings, "llm_ms"):
                     for attempt in range(2):
-                        output = await self.model.complete(prompt, Completion.model_json_schema())
+                        output = await self.model.complete(prompt, schema)
                         tokens.add(output.prompt_tokens, output.completion_tokens)
                         if output.finish_reason == "length":
                             answer = abstain("generation_limit")
                         elif output.finish_reason != "stop":
                             answer = abstain("invalid_response")
+                        elif choices:
+                            answer = selected_answer(output.content, choices, context)
                         else:
                             answer = validate_answer(output.content, context, extractive=extractive)
                         if attempt or answer.reason != "invalid_citation":
                             break
                         # Retry within the original deadline, without replaying untrusted output.
-                        prompt = messages(question, context, summarize=summarize)
-                        prompt[0]["content"] += (
-                            "\nИсправь ссылки. Используй только номера source из passages. "
-                            "Для каждого факта скопируй короткую непрерывную цитату из content "
-                            "этого source без изменений и ссылок в скобках. Если доказательств "
-                            "нет, верни пустой claims. Один документ не образует конфликт."
-                        )
+                        if prepared is not None and answer.citation_issue == "quote_not_found":
+                            choices = sentence_choices(context)
+                        if choices:
+                            prompt = sentence_messages(question, choices, summarize=summarize)
+                            schema = SentenceSelection.model_json_schema()
+                        else:
+                            prompt = messages(question, context, summarize=summarize)
+                            prompt[0]["content"] += (
+                                "\nИсправь ссылки. Используй только номера source из passages. "
+                                "Для каждого факта скопируй короткую непрерывную цитату из content "
+                                "этого source без изменений и ссылок в скобках. Если доказательств "
+                                "нет, верни пустой claims. Один документ не образует конфликт."
+                            )
                         if await self.model.count_tokens(prompt) > self.budget:
                             break
                         retry_issue = answer.citation_issue

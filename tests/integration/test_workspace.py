@@ -214,7 +214,7 @@ async def test_selected_document_revoked_on_citation_retry(
                 "stop",
             )
         assert (await corpus.api.delete(grant, headers=auth)).status_code == 204
-        return corpus.model.complete.return_value
+        return Generation('{"ids":[1]}', "stop")
 
     corpus.model.complete.side_effect = revoke_on_retry
     response = await corpus.api.post(

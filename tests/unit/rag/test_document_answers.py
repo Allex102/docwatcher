@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from docwatcher.config import Settings
 from docwatcher.dto.search import Question
 from docwatcher.llm.provider import Generation
-from docwatcher.rag.citations import validate_answer
+from docwatcher.rag.citations import selected_answer, sentence_choices, validate_answer
 from docwatcher.rag.context import document_context
 from docwatcher.rag.generation import Generator
 from tests.support.rag_samples import passage
@@ -102,3 +102,65 @@ def test_summary_requires_one_whole_document(extra: dict[str, object]) -> None:
         Question.model_validate(
             {"question": "Тезисы", "summarize": True, "document_id": uuid4(), **extra}
         )
+
+
+@pytest.mark.parametrize("summary", [False, True])
+async def test_selected_document_retry_by_sentence_id(summary: bool) -> None:
+    original = "Работу, включая проверка восстановления, проводит отдел «ИТ»."
+    first = passage("Порядок работ.\nСрок — 15 дней.")
+    second = first.model_copy(
+        update={
+            "chunk_id": uuid4(),
+            "chunk_index": 1,
+            "page_number": 3,
+            "content": original,
+            "end_offset": len(original),
+        }
+    )
+    model = Mock(count_tokens=AsyncMock(return_value=100), complete=AsyncMock())
+    model.complete.side_effect = [
+        completion("включая проверку восстановления"),
+        Generation('{"ids":[3,2]}', "stop", 110, 8),
+    ]
+    generator = Generator(model, Settings(_env_file="env.example"))
+    context = [first, second]
+    result = await generator.generate(
+        "Основные требования", context, prepared=context, summarize=summary
+    )
+    assert result.retry_issue == "quote_not_found"
+    assert (result.tokens.calls, result.tokens.prompt, result.tokens.completion) == (2, 210, 33)
+    prompt, schema = model.complete.await_args.args
+    assert list(schema["properties"]) == ["ids"]
+    assert "включая проверку" not in str(prompt)
+    assert json.loads(prompt[1]["content"])["sentences"][2] == {"id": 3, "text": original}
+    assert [s.chunk_id for s in result.answer.sources] == [second.chunk_id, first.chunk_id]
+    assert result.answer.sources[0].quote == original
+    assert result.answer.answer == original + " [1]\nСрок — 15 дней. [2]"
+
+
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [
+        ('{"ids":[]}', "insufficient_evidence"),
+        ('{"ids":[0]}', "invalid_citation"),
+        ('{"ids":[1,2]}', "invalid_citation"),
+        ('{"ids":[1,1]}', "invalid_response"),
+        ('{"ids":[true]}', "invalid_response"),
+        ('{"ids":[1],"text":"подмена"}', "invalid_response"),
+    ],
+)
+def test_bad_sentence_selection_rejects_entire_answer(raw: str, reason: str) -> None:
+    context = [passage()]
+    answer = selected_answer(raw, sentence_choices(context), context)
+    assert answer.insufficient_context and answer.reason == reason and not answer.sources
+
+
+def test_sentence_selection_never_returns_a_partial_fact_or_reference() -> None:
+    for text, reason in [
+        ("Выделено 85\n000 рублей.", "numeric_mismatch"),
+        ("См. [7]", "invalid_citation"),
+    ]:
+        context = [passage(text)]
+        result = selected_answer('{"ids":[1]}', sentence_choices(context), context)
+        assert not result.sources and result.reason == reason
+    assert sentence_choices([passage("Длинная строка " * 60)]) == []
