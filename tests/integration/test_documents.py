@@ -1274,17 +1274,20 @@ async def test_vector_chat_waits_for_document_writer(
             else:
                 await ProcessingService(repo, bucket, state.settings).reindex(doc.id)
             await session.flush()
-            writer = await session.scalar(text("select pg_backend_pid()"))
             resume.set()
-            # Commit only after PostgreSQL confirms the answer is blocked on this transaction.
-            async with asyncio.timeout(10), state.engine.connect() as conn:
-                while not await conn.scalar(
+            # pg_stat_activity can cache the backend list before chat connects.
+            # Poll live lock requests from the writer itself, without a third connection.
+            async with asyncio.timeout(10):
+                while not await session.scalar(
                     text(
-                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid)))"
-                    ),
-                    {"pid": writer},
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                        "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                    )
                 ):
-                    assert not task.done()
+                    if task.done():
+                        pytest.fail(
+                            f"Chat finished before writer commit: {task.result().status_code}"
+                        )
                     await asyncio.sleep(0.02)
         response = await asyncio.wait_for(task, 10)
         assert response.status_code == 409 and response.json()["code"] == "context_changed"
