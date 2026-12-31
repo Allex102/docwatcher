@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query'
 import { LogOut, Plus, Trash2 } from 'lucide-react'
 import { api, cache, signOut, type Schema } from './api'
 import { CopyText, date, Feedback, Modal, roles, useAction, useList } from './ui'
+import { RecipientPicker } from './Sharing'
 import type { WithUser } from './Documents'
 
 export function SettingsPage({ me }: WithUser) {
@@ -181,15 +182,16 @@ function GroupMembers({ id, me }: { id: string } & WithUser) {
   return (
     <>
       <form
-        className="row"
+        className="stack"
         onSubmit={(e) => {
           e.preventDefault()
           const form = e.currentTarget
-          const user = new FormData(form).get('user')
-          action.mutate(() => api(path + '/' + user, 'PUT'), { onSuccess: () => form.reset() })
+          const user = new FormData(form).get('target')
+          if (user)
+            action.mutate(() => api(path + '/' + user, 'PUT'), { onSuccess: () => form.reset() })
         }}
       >
-        <input name="user" required pattern="[0-9a-fA-F\-]{36}" placeholder="UUID участника" />
+        <RecipientPicker kind="user" forGroup />
         <button disabled={action.isPending}>
           <Plus />
           Добавить

@@ -1239,6 +1239,8 @@ async def test_vector_chat_waits_for_document_writer(
             question: str,
             passages: list[Passage],
             *,
+            prepared: list[Passage] | None = None,
+            summarize: bool = False,
             extractive: bool = False,
             adjacent: Neighbors | None = None,
             timings: dict[str, float] | None = None,
@@ -1370,3 +1372,17 @@ async def test_docx_preview_offsets_and_access(scenario: Scenario) -> None:
     )
     assert second["next_offset"] is None
     assert (first["text"] + second["text"]).rstrip() == text
+
+
+async def test_organization_upload(scenario: Scenario) -> None:
+    client = scenario.client
+    files = {"file": ("team.txt", b"team")}
+    response = await client.post(path, files=files, data={"organization_read": "true"})
+    doc = f"{path}/{response.raise_for_status().json()['document_id']}"
+    assert (await client.get(doc, headers=scenario.peer_headers)).json()["organization_read"]
+    assert (await client.get(doc, headers=scenario.other_headers)).status_code == 404
+    (await client.post(doc + "/versions", files=files)).raise_for_status()
+    assert (
+        await client.get(doc + "/versions/2/download", headers=scenario.peer_headers)
+    ).content == b"team"
+    assert (await client.delete(doc, headers=scenario.peer_headers)).status_code == 404

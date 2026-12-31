@@ -33,6 +33,7 @@ class DocumentSummary:
     created_at: datetime
     latest_version: VersionData | None
     favorite: bool
+    organization_read: bool
     folder_id: UUID | None
 
 

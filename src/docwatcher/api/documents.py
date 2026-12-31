@@ -2,7 +2,7 @@ from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, Form, Path, Query, Response, UploadFile
 
 from docwatcher.dependencies import get_document_service
 from docwatcher.documents.enums import ValidationSize
@@ -33,8 +33,13 @@ Service = Annotated[DocumentUseCases, Depends(get_document_service)]
     description="Создаёт документ и его первую версию из PDF, DOCX или TXT размером до 20 МиБ.",
     summary="Загрузить документ",
 )
-async def upload(file: UploadFile, service: Service) -> Version:
-    return present(Version, await service.upload(file.filename or "", file.file))
+async def upload(
+    file: UploadFile, service: Service, organization_read: Annotated[bool, Form()] = False
+) -> Version:
+    return present(
+        Version,
+        await service.upload(file.filename or "", file.file, organization_read=organization_read),
+    )
 
 
 @router.post(

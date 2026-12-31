@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from docwatcher.dto.search import RefusalReason
+from docwatcher.dto.search import CitationIssue, RefusalReason
 
 from .base_rag import Source
 
@@ -35,6 +35,9 @@ class Answer(BaseModel):
     )
     sources: list[Citation] = Field(
         description="Источники информации, использованные в ответе",
+    )
+    citation_issue: CitationIssue | None = Field(
+        default=None, description="Причина отклонения цитаты"
     )
     reason: RefusalReason | None = Field(default=None, description="Причина отказа от ответа")
     has_conflict: bool = Field(

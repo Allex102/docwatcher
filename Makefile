@@ -96,6 +96,13 @@ test-rag:
 	docker compose exec backend alembic current --check-heads
 	docker compose exec -e API_PORT=8000 -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_LLM_TESTS=1 backend pytest -p no:cacheprovider tests/e2e/test_vectors.py
 
+.PHONY: test-severny
+test-severny:
+	@test -f "$(ARCHIVE)" || { echo "make test-severny ARCHIVE=/path/to/severny_vector_100_docx.zip"; exit 1; }
+	docker compose exec -T backend alembic current --check-heads
+	docker compose exec -T -e APP_ENV=testing -e RUN_VECTOR_TESTS=1 -e RUN_LLM_TESTS=1 \
+		-e SEVERNY_VECTOR_ZIP=- -e SEVERNY_QUICK="$(QUICK)" backend pytest -p no:cacheprovider -qs tests/e2e/test_severny_vector.py < "$(ARCHIVE)"
+
 test-rag-quality:
 	docker compose exec -T backend alembic current --check-heads
 	docker compose exec -T -e APP_ENV=testing -e RUN_LLM_TESTS=1 \

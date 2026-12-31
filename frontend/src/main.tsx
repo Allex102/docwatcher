@@ -1,5 +1,5 @@
 import { createRoot } from 'react-dom/client'
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import {
   BrowserRouter,
   Link,
@@ -28,10 +28,12 @@ import { cache, signOut, useData, useSession, type Schema } from './api'
 import { Auth } from './Auth'
 import { Brand, Feedback, roles, Theme } from './ui'
 import { Chat, Conversation, HistoryPage, SearchPage } from './Chat'
-import { Documents, DocumentPage } from './Documents'
 import { Admin, SettingsPage, Analytics } from './Admin'
 import './fonts.css'
 import './style.css'
+
+const Documents = lazy(async () => ({ default: (await import('./Documents')).Documents }))
+const DocumentPage = lazy(async () => ({ default: (await import('./Documents')).DocumentPage }))
 
 document.documentElement.dataset.theme = localStorage.getItem('theme') ?? 'light'
 function App() {
@@ -142,18 +144,20 @@ function Workspace({ me }: { me: Schema['Profile'] }) {
             </button>
           </div>
         </header>
-        <Routes>
-          <Route path="/" element={<Chat key={loc.key} me={me} />} />
-          <Route path="/chat/:id" element={<Conversation key={loc.key} me={me} />} />
-          <Route path="/history" element={<HistoryPage key={loc.key} />} />
-          <Route path="/search" element={<SearchPage />} />
-          <Route path="/documents" element={<Documents me={me} />} />
-          <Route path="/documents/:id" element={<DocumentPage key={loc.key} me={me} />} />
-          <Route path="/settings" element={<SettingsPage me={me} />} />
-          {admin && <Route path="/analytics" element={<Analytics />} />}
-          {(admin || me.is_superadmin) && <Route path="/admin" element={<Admin me={me} />} />}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+        <Suspense fallback={<Feedback busy />}>
+          <Routes>
+            <Route path="/" element={<Chat key={loc.key} me={me} />} />
+            <Route path="/chat/:id" element={<Conversation key={loc.key} me={me} />} />
+            <Route path="/history" element={<HistoryPage key={loc.key} />} />
+            <Route path="/search" element={<SearchPage />} />
+            <Route path="/documents" element={<Documents me={me} />} />
+            <Route path="/documents/:id" element={<DocumentPage key={loc.key} me={me} />} />
+            <Route path="/settings" element={<SettingsPage me={me} />} />
+            {admin && <Route path="/analytics" element={<Analytics />} />}
+            {(admin || me.is_superadmin) && <Route path="/admin" element={<Admin me={me} />} />}
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
       </main>
     </div>
   )

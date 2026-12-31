@@ -889,3 +889,46 @@ blockquote {
     grid-row: 1;
   }
 }
+
+.attachments {
+  gap: 6px;
+}
+.prompt .attachments {
+  margin-bottom: 10px;
+}
+.attachment {
+  padding: 5px 9px;
+  color: var(--accent);
+  background: var(--tint);
+  border: none;
+  font-size: 12px;
+}
+.attachment span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.attachment-options {
+  max-height: 38dvh;
+  overflow-y: auto;
+}
+.attachment-options label {
+  padding: 10px 6px;
+  cursor: pointer;
+  border-radius: 9px;
+}
+.attachment-options label:has(:checked) {
+  background: var(--tint);
+}
+.attachment-options label:has(:disabled) {
+  opacity: 0.65;
+  cursor: default;
+}
+.attachment-options input {
+  flex: none;
+}
+.attachment-list {
+  border: none;
+  padding: 0;
+  margin: 0;
+}

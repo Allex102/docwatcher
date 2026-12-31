@@ -30,7 +30,12 @@ class DocumentUseCases:
     cleanup: DocumentCleanup
 
     async def upload(
-        self, filename: str, stream: BinaryIO, doc_id: UUID | None = None
+        self,
+        filename: str,
+        stream: BinaryIO,
+        doc_id: UUID | None = None,
+        *,
+        organization_read: bool = False,
     ) -> VersionData:
         target = doc_id or uuid4()
         key = f"{self.access.tenant}/{target}/{uuid4()}"
@@ -60,9 +65,12 @@ class DocumentUseCases:
                         tenant_id=self.access.tenant,
                         owner_id=self.access.owner,
                         title=info.name,
+                        organization_read=organization_read,
                         delete_bucket=storage.bucket,
                     )
                     await repo.save(doc)
+                    if organization_read:
+                        scope.audit("document.granted.organization", target)
                     number = 1
                 else:
                     # Recheck access and deletion after PUT, then serialize version numbering.

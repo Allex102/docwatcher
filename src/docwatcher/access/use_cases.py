@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
 
 from docwatcher.administration.dto import Member
@@ -8,17 +9,17 @@ from docwatcher.exceptions.auth import Conflict, NotFound
 from docwatcher.infrastructure.unit_of_work import Repositories
 from docwatcher.models import DocumentGrant, Group, Membership
 
-from .dto import GrantInfo, GroupInfo, Recipient
+from .dto import GrantInfo, GroupInfo, Recipient, RecipientOption
 
 
 def group_info(group: Group) -> GroupInfo:
     return GroupInfo(group.id, group.name, group.created_at)
 
 
-def grant_info(grant: DocumentGrant) -> GrantInfo:
+def grant_info(grant: DocumentGrant, label: str) -> GrantInfo:
     recipient = grant.user_id or grant.group_id
     assert recipient is not None  # one_grant_recipient constraint
-    return GrantInfo("user" if grant.user_id else "group", recipient, grant.created_at)
+    return GrantInfo("user" if grant.user_id else "group", recipient, grant.created_at, label)
 
 
 async def group_target(tx: Repositories, actor: Membership, user_id: UUID) -> Membership:
@@ -89,24 +90,57 @@ class GrantUseCases:
         async with self.access.account() as (tx, current):
             await tx.documents(current.member).get(document_id)
             rows = await tx.grants.grants(current.member.tenant_id, document_id, limit, offset)
-            return [grant_info(g) for g in rows]
+            return [grant_info(*row) for row in rows]
 
-    async def grant(self, document_id: UUID, kind: Recipient, recipient_id: UUID) -> None:
+    async def recipients(
+        self, kind: Recipient, query: str, *, for_group: bool
+    ) -> list[RecipientOption]:
         async with self.access.account() as (tx, current):
             member = current.member
-            if member.role == "viewer":
+            if member.role == "viewer" or (
+                for_group and (member.role == "editor" or kind != "user")
+            ):
                 raise Forbidden
-            await tx.documents(member).get(document_id, lock=True)
-            if kind == "user" and recipient_id == member.user_id:
-                raise Conflict
-            if not await tx.grants.lock_recipient(member.tenant_id, kind, recipient_id):
-                raise NotFound
-            if await tx.grants.grant(member.tenant_id, document_id, kind, recipient_id):
-                tx.audit.by(member, f"document.granted.{kind}", recipient_id, resource=document_id)
+            return await tx.grants.recipients(member, kind, query.strip(), for_group=for_group)
 
-    async def revoke(self, document_id: UUID, kind: Recipient, recipient_id: UUID) -> None:
+    async def owned_ids(
+        self, folder_id: UUID | None, favorites: bool, title: str | None
+    ) -> list[UUID]:
+        async with self.access.account() as (tx, current):
+            if current.member.role == "viewer":
+                raise Forbidden
+            return await tx.documents(current.member).owned_ids(folder_id, favorites, title)
+
+    async def change(
+        self,
+        ids: list[UUID],
+        kind: Recipient | Literal["organization"],
+        recipient: UUID | None,
+        *,
+        enabled: bool,
+    ) -> None:
         async with self.access.account() as (tx, current):
             member = current.member
-            await tx.documents(member).get(document_id, lock=True)
-            if await tx.grants.revoke(member.tenant_id, document_id, kind, recipient_id):
-                tx.audit.by(member, f"document.revoked.{kind}", recipient_id, resource=document_id)
+            if enabled and member.role == "viewer":
+                raise Forbidden
+            docs = await tx.documents(member).lock_owned(ids)
+            tenant = member.tenant_id
+            if kind == "organization":
+                changed = []
+                for doc in docs:
+                    if doc.organization_read != enabled:
+                        doc.organization_read = enabled
+                        changed.append(doc.id)
+            else:
+                assert recipient is not None
+                if enabled:
+                    if kind == "user" and recipient == member.user_id:
+                        raise Conflict
+                    if not await tx.grants.lock_recipient(tenant, kind, recipient):
+                        raise NotFound
+                    changed = await tx.grants.grant(tenant, ids, kind, recipient)
+                else:
+                    changed = await tx.grants.revoke(tenant, ids, kind, recipient)
+            action = "granted" if enabled else "revoked"
+            for document in changed:
+                tx.audit.by(member, f"document.{action}.{kind}", recipient, resource=document)

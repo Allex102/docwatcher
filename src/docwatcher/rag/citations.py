@@ -3,12 +3,12 @@
 import re
 from unicodedata import normalize
 
-from docwatcher.dto.search import Answer, Citation, Passage, RefusalReason
-from docwatcher.llm.contracts import Completion
+from docwatcher.dto.search import Answer, Citation, CitationIssue, Passage, RefusalReason
+from docwatcher.llm.contracts import Claim, Completion, MultiDocumentSelection, SentenceSelection
 
 # Prefer dates to decimal numbers. Keep the unit attached to its value so
 # exchanging two amounts or percentages doesn't validate just the digits.
-_NUMBER = r"[+−-]?\d+(?:[ \u00a0\u202f]\d{3}\b)*(?:[.,]\d+)?"
+_NUMBER = r"[+−-]?\d+(?:\s+\d{3}\b)*(?:[.,]\d+)?"
 _SCALE = r"(?:тыс(?:яч(?:а|и|у)?)?|млн|млрд|трлн|(?:миллион|миллиард|триллион)(?:а|ов)?)\b"
 _CURRENCY = r"(?:₽|€|\$|руб(?:ль|ля|лей)?\b|доллар(?:а|ов)?\b|евро\b|usd\b|eur\b|rub\b)"
 _FACT = re.compile(
@@ -58,12 +58,28 @@ def _whole_numbers(quote: str, content: str) -> bool:
     return False
 
 
-def abstain(reason: RefusalReason) -> Answer:
+_QUOTES = str.maketrans("«»“”„‟", '"' * 6)
+
+
+def _original_quote(quote: str, content: str) -> str | None:
+    """Match only whitespace and double-quote variants. Return the original text."""
+    if quote in content:
+        return quote
+    # Translation is one-to-one, so match offsets also apply to the unmodified source.
+    pattern = r"\s+".join(re.escape(word) for word in quote.translate(_QUOTES).split())
+    match = re.search(pattern, content.translate(_QUOTES))
+    if not match or match.end() - match.start() > 512:
+        return None
+    return content[match.start() : match.end()]
+
+
+def abstain(reason: RefusalReason, issue: CitationIssue | None = None) -> Answer:
     return Answer(
         answer="В документах недостаточно информации для ответа.",
         sources=[],
         insufficient_context=True,
         reason=reason,
+        citation_issue=issue,
     )
 
 
@@ -105,6 +121,43 @@ def _restore_duration_units(text: str, quote: str) -> str:
     return _DURATION.sub(restore, text)
 
 
+def sentence_choices(context: list[Passage]) -> list[Claim]:
+    """Build a bounded menu from approved text only. Never truncate a long sentence."""
+    choices: list[Claim] = []
+    for source, passage in enumerate(context, 1):
+        for part in re.split(r"[\r\n]+|(?<=[.!?])\s+(?=[А-ЯЁA-Z])", passage.content):
+            if not (quote := part.strip()):
+                continue
+            if len(choices) >= 128:
+                return []
+            try:
+                choices.append(Claim(source=source, quote=quote, text=quote))
+            except ValueError:
+                # The ordinary retry can still quote a shorter span of this passage.
+                return []
+    return choices
+
+
+def selected_answer(raw: str, choices: list[Claim], context: list[Passage]) -> Answer:
+    """Only complete, server-owned excerpts may enter the response on this retry."""
+    try:
+        multiple = len({p.document_id for p in context}) > 1
+        schema = MultiDocumentSelection if multiple else SentenceSelection
+        selection = schema.model_validate_json(raw)
+        ids = selection.ids
+    except ValueError:
+        return abstain("invalid_response")
+    if len(set(ids)) != len(ids):
+        return abstain("invalid_response")
+    if any(i < 1 or i > len(choices) for i in ids):
+        return abstain("invalid_citation", "source_out_of_range")
+    completion = Completion(
+        claims=[choices[i - 1] for i in ids],
+        has_conflict=isinstance(selection, MultiDocumentSelection) and selection.has_conflict,
+    )
+    return validate_answer(completion.model_dump_json(), context, extractive=True)
+
+
 def validate_answer(raw: str, context: list[Passage], *, extractive: bool = False) -> Answer:
     try:
         completion = Completion.model_validate_json(raw)
@@ -119,10 +172,12 @@ def validate_answer(raw: str, context: list[Passage], *, extractive: bool = Fals
     )
     for number, claim in enumerate(completion.claims, 1):
         if claim.source > len(context):
-            return abstain("invalid_citation")
+            return abstain("invalid_citation", "source_out_of_range")
         source = context[claim.source - 1]
-        if claim.quote not in source.content:
-            return abstain("invalid_citation")
+        quote = _original_quote(claim.quote, source.content)
+        if quote is None:
+            return abstain("invalid_citation", "quote_not_found")
+        claim.quote = quote
         if not _whole_numbers(claim.quote, source.content) or not facts(claim.text) <= facts(
             claim.quote
         ):
@@ -131,16 +186,19 @@ def validate_answer(raw: str, context: list[Passage], *, extractive: bool = Fals
             return abstain("numeric_mismatch")
         sources.append(Citation(**source.model_dump(exclude={"content"}), quote=claim.quote))
         if extractive and re.search(r"\[\d+\]", claim.quote):
-            return abstain("invalid_citation")
+            return abstain("invalid_citation", "embedded_reference")
         text = claim.quote if extractive else _restore_duration_units(claim.text, claim.quote)
         if comparison and not extractive:
             text = f"Версия {source.version} — {text}"
         lines.append(f"{text} [{number}]")
     if completion.has_conflict:
         documents = {source.document_id for source in sources}
-        quotes = {" ".join(source.quote.casefold().split()).rstrip(".") for source in sources}
+        quotes = {
+            " ".join(source.quote.translate(_QUOTES).casefold().split()).rstrip(".")
+            for source in sources
+        }
         if len(documents) < 2 or len(quotes) < 2:
-            return abstain("invalid_citation")
+            return abstain("invalid_citation", "unsupported_conflict")
         lines.insert(0, "В документах обнаружено противоречие.")
         lines.append("По этим фрагментам нельзя определить, какая версия верна.")
     return Answer(

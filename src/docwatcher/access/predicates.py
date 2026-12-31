@@ -18,7 +18,9 @@ def readable(tenant: UUID, user: UUID) -> ColumnElement[bool]:
     return and_(
         Document.tenant_id == tenant,
         Document.deleting.is_(False),
-        or_(Document.owner_id == user, Document.id.in_(shared)),
+        or_(
+            Document.owner_id == user, Document.organization_read.is_(True), Document.id.in_(shared)
+        ),
     )
 
 

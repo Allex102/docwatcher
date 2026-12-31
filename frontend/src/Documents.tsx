@@ -1,17 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import {
-  ArrowLeft,
-  FolderInput,
-  FolderPlus,
-  Star,
-  Plus,
-  Trash2,
-  Users,
-  UploadCloud,
-} from 'lucide-react'
-import { api, ApiError, cache, useData, type Schema } from './api'
+import { ArrowLeft, FolderInput, FolderPlus, Star, Trash2, Users, UploadCloud } from 'lucide-react'
+import { uploadDocument, api, ApiError, cache, useData, type Schema } from './api'
+import { Access, UploadVisibility } from './Sharing'
 import { Chat } from './Chat'
 import { Reader } from './Reader'
 import { CopyText, date, Feedback, FileName, Modal, useAction, useList } from './ui'
@@ -54,13 +46,10 @@ const processing = (v?: Version | null) => !!v && !['failed', 'indexed'].include
 function Upload({ id }: { id?: string }) {
   const ref = useRef<HTMLInputElement>(null)
   const navigate = useNavigate()
+  const [shared, setShared] = useState(false)
   const [tooBig, setTooBig] = useState(false)
   const upload = useMutation({
-    mutationFn: (file: File) => {
-      const data = new FormData()
-      data.set('file', file)
-      return api<Version>(id ? '/documents/' + id + '/versions' : '/documents', 'POST', data)
-    },
+    mutationFn: (file: File) => uploadDocument(file, id, shared),
     onSuccess: (v) => {
       void cache.invalidateQueries({
         predicate: (q) => String(q.queryKey[0]).startsWith('/documents'),
@@ -69,7 +58,10 @@ function Upload({ id }: { id?: string }) {
     },
   })
   return (
-    <div>
+    <div className="wrap">
+      {!id && (
+        <UploadVisibility shared={shared} setShared={setShared} disabled={upload.isPending} />
+      )}
       <input
         hidden
         type="file"
@@ -97,9 +89,24 @@ function Upload({ id }: { id?: string }) {
 }
 type Folder = Schema['Folder']
 
-function LibraryRows({ path, folders }: { path: string; folders: Folder[] }) {
+function LibraryRows({ path, folders, me }: WithUser & { path: string; folders: Folder[] }) {
   const { rows, controls } = useList<Schema['Summary']>(path)
   const change = useAction()
+  const [selected, setSelected] = useState<string[]>([])
+  const [sharing, setSharing] = useState(false)
+  const [notice, setNotice] = useState('')
+  const selectAll = useMutation({
+    mutationFn: () => api<string[]>(path.replace('/documents', '/documents/access/owned')),
+    onSuccess: (ids) => {
+      if (ids.length > 500) {
+        setSelected([])
+        setNotice('Выберите до 500 документов. Уточните фильтр.')
+      } else {
+        setSelected(ids)
+        setNotice(ids.length ? '' : 'Среди найденных документов нет ваших.')
+      }
+    },
+  })
   const [moving, setMoving] = useState<Schema['Summary']>()
   function organize(id: string, data: Schema['PreferenceChange']) {
     change.mutate(() => api('/documents/' + id + '/preferences', 'PATCH', data), {
@@ -110,6 +117,47 @@ function LibraryRows({ path, folders }: { path: string; folders: Folder[] }) {
   return (
     <>
       {!moving && <Feedback error={change.error} />}
+      {me.role !== 'viewer' && (
+        <>
+          <div className="wrap">
+            <button disabled={selectAll.isPending} onClick={() => selectAll.mutate()}>
+              {path.includes('?') ? 'Выбрать все мои по фильтру' : 'Выбрать все мои документы'}
+            </button>
+            {selected.length > 0 && (
+              <>
+                <button disabled={selectAll.isPending} onClick={() => setSelected([])}>
+                  Снять выделение
+                </button>
+                <button
+                  className="primary"
+                  disabled={selectAll.isPending}
+                  onClick={() => setSharing(true)}
+                >
+                  <Users /> Доступ · {selected.length}
+                </button>
+              </>
+            )}
+            {notice && <small role="status">{notice}</small>}
+            <Feedback error={selectAll.error} busy={selectAll.isPending} />
+          </div>
+          {sharing && (
+            <Modal
+              title={'Доступ к документам · ' + selected.length}
+              close={() => setSharing(false)}
+            >
+              <Access
+                ids={selected}
+                editor={me.role === 'editor'}
+                done={() => {
+                  setSharing(false)
+                  setSelected([])
+                  setNotice('Доступ обновлён. Документов: ' + selected.length)
+                }}
+              />
+            </Modal>
+          )}
+        </>
+      )}
       <div className="docrow captions">
         <span>Название</span>
         <span>Размер</span>
@@ -121,10 +169,29 @@ function LibraryRows({ path, folders }: { path: string; folders: Folder[] }) {
         const folder = folders.find((f) => f.id === d.folder_id)
         return (
           <div key={d.id} className="docrow">
-            <Link to={'/documents/' + d.id}>
-              <FileName name={d.title} />
-              {folder && <small className="folder-tag">{folder.name}</small>}
-            </Link>
+            <div className="row">
+              {me.role !== 'viewer' && d.owner_id === me.user_id && (
+                <input
+                  type="checkbox"
+                  aria-label={'Выбрать ' + d.title}
+                  checked={selected.includes(d.id)}
+                  disabled={
+                    selectAll.isPending || (selected.length >= 500 && !selected.includes(d.id))
+                  }
+                  onChange={(e) => {
+                    setNotice('')
+                    setSelected(
+                      e.target.checked ? [...selected, d.id] : selected.filter((id) => id !== d.id),
+                    )
+                  }}
+                />
+              )}
+              <Link to={'/documents/' + d.id}>
+                <FileName name={d.title} />
+                {folder && <small className="folder-tag">{folder.name}</small>}
+                {d.organization_read && <small className="muted">Вся организация</small>}
+              </Link>
+            </div>
             <small>{v && size(v.size_bytes)}</small>
             <small>{date(v?.created_at ?? d.created_at)}</small>
             <span>{v && <Status v={v} />}</span>
@@ -312,57 +379,8 @@ export function Documents({ me }: WithUser) {
           </form>
         </Modal>
       )}
-      <LibraryRows key={path} path={path} folders={folders.data ?? []} />
+      <LibraryRows me={me} key={path} path={path} folders={folders.data ?? []} />
     </section>
-  )
-}
-function Access({ path }: { path: string }) {
-  const { rows, controls } = useList<Schema['GrantInfo']>(path)
-  const change = useAction()
-  return (
-    <div className="stack">
-      <p>Чтение и скачивание всех версий, включая будущие.</p>
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault()
-          const form = e.currentTarget
-          const data = new FormData(form)
-          change.mutate(
-            () => api(path + '/' + data.get('kind') + '/' + data.get('target'), 'PUT'),
-            { onSuccess: () => form.reset() },
-          )
-        }}
-      >
-        <select aria-label="Получатель" name="kind">
-          <option value="user">Пользователь</option>
-          <option value="group">Группа</option>
-        </select>
-        <input required name="target" pattern="[0-9a-fA-F\-]{36}" placeholder="UUID получателя" />
-        <button className="primary" disabled={change.isPending}>
-          <Plus />
-          Предоставить доступ
-        </button>
-      </form>
-      <Feedback error={change.error} />
-      {rows.map((g) => (
-        <div key={g.kind + g.recipient_id} className="bar">
-          <span>
-            {g.kind === 'group' ? 'Группа' : 'Пользователь'} · {g.recipient_id}
-          </span>
-          <button
-            disabled={change.isPending}
-            onClick={() => {
-              if (confirm('Отозвать доступ?'))
-                change.mutate(() => api(path + '/' + g.kind + '/' + g.recipient_id, 'DELETE'))
-            }}
-          >
-            Отозвать
-          </button>
-        </div>
-      ))}
-      {controls}
-    </div>
   )
 }
 export function DocumentPage({ me }: WithUser) {
@@ -392,7 +410,12 @@ export function DocumentPage({ me }: WithUser) {
         Документы
       </Link>
       <div className="bar">
-        <h2>{data.title}</h2>
+        <div>
+          <h2>{data.title}</h2>
+          {data.organization_read && (
+            <small className="muted">Все версии доступны всей организации</small>
+          )}
+        </div>
         <CopyText value={data.id} />
       </div>
       <div className="wrap">
@@ -441,7 +464,12 @@ export function DocumentPage({ me }: WithUser) {
             </button>
             {access && (
               <Modal title="Доступ к документу" close={() => setAccess(false)}>
-                <Access path={path + '/acl'} />
+                <Access
+                  ids={[data.id]}
+                  document={data}
+                  editor={me.role === 'editor'}
+                  done={() => setAccess(false)}
+                />
               </Modal>
             )}
             {v && v.status === 'failed' && (

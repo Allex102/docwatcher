@@ -28,6 +28,7 @@ class Summary(BaseModel):
     created_at: datetime
     latest_version: Version | None
     favorite: bool
+    organization_read: bool
     folder_id: UUID | None
 
 

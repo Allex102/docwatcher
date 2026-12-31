@@ -102,6 +102,22 @@ def uncovered(passage: Passage, selected: list[Passage]) -> Passage | None:
     return _slice(passage, start, end)
 
 
+def document_context(passages: list[Passage]) -> list[Passage]:
+    """Keep ordered evidence without duplicated overlap or an override and its payload."""
+    context: list[Passage] = []
+    neighbors = passage_neighbors(passages, None)
+    blocked = set()
+    for passage in passages:
+        if passage.document_id in blocked:
+            continue
+        whole = trim_edges(passage, neighbors)
+        if whole is not None and (candidate := uncovered(whole, context)):
+            context.append(candidate)
+        if _OVERRIDE.search(passage.content):
+            blocked.add(passage.document_id)
+    return context
+
+
 async def fit_context(
     model: LanguageModel,
     question: str,

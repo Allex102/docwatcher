@@ -627,7 +627,11 @@ async def test_transfer_blocked_owner(client_db: tuple[httpx.AsyncClient, Factor
     async with factory.begin() as db:
         db.add(
             Document(
-                id=doc_id, tenant_id=owner.tenant_id, owner_id=editor.user_id, title="report.txt"
+                id=doc_id,
+                tenant_id=owner.tenant_id,
+                owner_id=editor.user_id,
+                title="report.txt",
+                organization_read=True,
             )
         )
     doc = f"documents/{doc_id}"
@@ -657,3 +661,106 @@ async def test_transfer_blocked_owner(client_db: tuple[httpx.AsyncClient, Factor
         ("document.transferred_from", str(editor.user_id)),
         ("document.transferred_to", str(next_editor.user_id)),
     }
+
+
+async def test_bulk_sharing(client_db: tuple[httpx.AsyncClient, Factory]) -> None:
+    api, factory = client_db
+    owner = await register(api, f"{uuid4()}@example.org")
+    outsider = await register(api, f"{uuid4()}@example.org")
+    email = f"{uuid4()}@example.org"
+    viewer = await accept(api, await invite(api, owner, email, "viewer"))
+    editor = await accept(api, await invite(api, owner, f"{uuid4()}@example.org", "editor"))
+    auth, guest, author = headers(owner), headers(viewer), headers(editor)
+    ids = [uuid4(), uuid4(), uuid4()]
+    async with factory.begin() as db:
+        for i, uid in enumerate(ids):
+            db.add(
+                Document(
+                    id=uid,
+                    tenant_id=owner.tenant_id,
+                    owner_id=editor.user_id if i == 2 else owner.user_id,
+                    title=f"policy-{i}.txt",
+                )
+            )
+
+    path = "documents/access"
+    lookup = path + "/recipients"
+    query = {"kind": "user", "query": email[:6]}
+    expected = [{"id": str(viewer.user_id), "label": email}]
+    assert (await api.post(lookup, headers=auth, json=query)).json() == expected
+    assert (await api.post(lookup, headers=guest, json=query)).status_code == 403
+    assert (await api.post(lookup, headers=author, json=query)).json() == []
+    exact = {"kind": "user", "query": email}
+    assert (await api.post(lookup, headers=author, json=exact)).json() == expected
+    assert (await api.post(lookup, headers=headers(outsider), json=exact)).json() == []
+    group = (await api.post("admin/groups", headers=auth, json={"name": "HR"})).json()["id"]
+    assert (await api.post(lookup, headers=auth, json={"kind": "group"})).json() == [
+        {"id": group, "label": "HR"}
+    ]
+    (
+        await api.put(f"admin/groups/{group}/members/{viewer.user_id}", headers=auth)
+    ).raise_for_status()
+
+    selected = list(map(str, ids[:2]))
+    assert set((await api.get(path + "/owned", headers=auth)).json()) == set(selected)
+    assert (await api.get(path + "/owned?title=policy-1", headers=auth)).json() == selected[1:]
+    body = {"kind": "organization", "document_ids": selected, "enabled": True}
+    for invalid in [[], selected * 2, [str(uuid4()) for _ in range(501)]]:
+        assert (
+            await api.put(path, headers=auth, json=body | {"document_ids": invalid})
+        ).status_code == 422
+    assert (await api.put(path, headers=guest, json=body)).status_code == 403
+    mixed = body | {"document_ids": list(map(str, ids))}
+    assert (await api.put(path, headers=auth, json=mixed)).status_code == 404
+    assert (await api.get("documents", headers=guest)).json() == []
+    assert (await api.put(path, headers=auth, json=body)).status_code == 204
+    assert (await api.put(path, headers=author, json=body)).status_code == 404
+    assert (await api.get("documents", headers=headers(outsider))).json() == []
+    assert len((await api.get("documents", headers=guest)).json()) == 2
+    assert (await api.get(path + "/owned", headers=author)).json() == [str(ids[2])]
+    individual = body | {"kind": "user", "recipient_id": str(viewer.user_id)}
+    team = body | {"kind": "group", "recipient_id": group}
+    for payload in [
+        individual,
+        team,
+        individual,
+        body | {"enabled": False},
+        individual | {"enabled": False},
+    ]:
+        (await api.put(path, headers=auth, json=payload)).raise_for_status()
+    assert len((await api.get("documents", headers=guest)).json()) == 2
+    assert len((await api.get("documents", headers=author)).json()) == 1
+    for doc in selected:
+        (grant,) = (await api.get(f"documents/{doc}/acl", headers=auth)).json()
+        assert grant["label"] == "HR"
+    (await api.put(path, headers=auth, json=team | {"enabled": False})).raise_for_status()
+    assert (await api.get("documents", headers=guest)).json() == []
+    events = (await api.get("admin/audit?limit=100", headers=auth)).json()
+    assert len([e for e in events if e["action"] == "document.granted.user"]) == 2
+
+
+async def test_share_across_pages_before_invitation(
+    client_db: tuple[httpx.AsyncClient, Factory],
+) -> None:
+    api, factory = client_db
+    owner = await register(api, f"{uuid4()}@example.org")
+    auth = headers(owner)
+    async with factory.begin() as db:
+        db.add_all(
+            Document(tenant_id=owner.tenant_id, owner_id=owner.user_id, title=f"doc-{i}.txt")
+            for i in range(100)
+        )
+    ids = (await api.get("documents/access/owned", headers=auth)).raise_for_status().json()
+    assert len(set(ids)) == 100
+    change = {"document_ids": ids, "kind": "organization", "enabled": True}
+    (await api.put("documents/access", headers=auth, json=change)).raise_for_status()
+    viewer = await accept(api, await invite(api, owner, f"{uuid4()}@example.org", "viewer"))
+    docs = (await api.get("documents?limit=100", headers=headers(viewer))).raise_for_status().json()
+    assert {d["id"] for d in docs if d["organization_read"]} == set(ids)
+    folder = (await api.post("documents/folders", headers=auth, json={"name": "Test"})).json()["id"]
+    pref = {"folder_id": folder, "favorite": True}
+    (await api.patch(f"documents/{ids[0]}/preferences", headers=auth, json=pref)).raise_for_status()
+    selected = await api.get(
+        f"documents/access/owned?folder_id={folder}&favorites=true", headers=auth
+    )
+    assert selected.raise_for_status().json() == ids[:1]

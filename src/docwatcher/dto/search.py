@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
 
-ScoreType = Literal["cosine", "keyword", "rrf", "rerank", "adjacent"]
+ScoreType = Literal["cosine", "keyword", "rrf", "rerank", "adjacent", "document"]
 
 
 class Source(BaseModel):
@@ -97,6 +97,10 @@ QueryText = Annotated[
 
 VersionNumber = Annotated[int, Field(strict=True, ge=1, le=2147483647)]
 
+CitationIssue = Literal[
+    "source_out_of_range", "quote_not_found", "embedded_reference", "unsupported_conflict"
+]
+
 RefusalReason = Literal[
     "no_results",
     "context_limit",
@@ -119,6 +123,7 @@ class Citation(Source):
 class Answer(BaseModel):
     answer: str
     sources: list[Citation]
+    citation_issue: CitationIssue | None = None
     reason: RefusalReason | None = None
     has_conflict: bool = False
     insufficient_context: bool
@@ -148,6 +153,12 @@ class Search(Filters):
 class Question(Filters):
     """Запрос на генерацию ответа по документам."""
 
+    document_ids: tuple[UUID, ...] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=5,
+        description="Ограничить чат выбранными документами. Вместо document_id.",
+    )
     reply_to: UUID | None = Field(
         default=None, description="Продолжить свой доступный диалог с указанного ответа"
     )
@@ -157,6 +168,9 @@ class Question(Filters):
     compare_versions: tuple[VersionNumber, VersionNumber] | None = Field(
         default=None, description="Две версии указанного документа для сравнения"
     )
+    summarize: bool = Field(
+        default=False, strict=True, description="Краткая выжимка выбранных документов целиком"
+    )
     extractive: bool = Field(
         default=False, strict=True, description="Вернуть только дословные цитаты"
     )
@@ -165,13 +179,31 @@ class Question(Filters):
     )
 
     @model_validator(mode="after")
-    def check_comparison(self) -> Self:
+    def check_task(self) -> Self:
+        if self.document_ids and (
+            self.document_id is not None or len(set(self.document_ids)) != len(self.document_ids)
+        ):
+            raise ValueError("Use either document_id or distinct document_ids")
+        if self.summarize and (
+            not self.whole_document or self.extractive or self.reply_to is not None
+        ):
+            raise ValueError("Summary requires full documents without history or extracts")
         if self.compare_versions is not None:
             if not self.agentic or self.document_id is None:
                 raise ValueError("compare_versions requires agentic and document_id")
             if self.top_k < 2 or self.compare_versions[0] >= self.compare_versions[1]:
                 raise ValueError("Use two increasing version numbers and top_k >= 2")
         return self
+
+    @property
+    def whole_document(self) -> bool:
+        return (
+            (self.document_id is not None or self.document_ids is not None)
+            and self.compare_versions is None
+            and self.page_from is None
+            and self.page_to is None
+            and self.min_score is None
+        )
 
 
 class HistoryItem(BaseModel):

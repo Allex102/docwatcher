@@ -1,6 +1,5 @@
 """Evaluate retrieval separately from the eight Altair chat scenarios."""
 
-import asyncio
 import json
 import logging
 import os
@@ -10,7 +9,6 @@ from time import perf_counter
 from typing import Any
 from uuid import UUID, uuid4
 
-import httpx
 import pytest
 
 from docwatcher.agents.enums import AgentVars
@@ -19,30 +17,8 @@ from docwatcher.dto import Result
 from docwatcher.schemas import Answer, Passage, rag_mappers
 from tests.support.jwt_api import accept, authenticated_api, headers, invite
 from tests.support.rag_quality import CASES, DOCUMENTS, evaluate, latency
+from tests.support.rag_upload import upload, wait_indexed
 from tests.support.retrieval_quality import QUERIES, Scores, corpus, report, score_at_five
-
-
-async def upload(api: httpx.AsyncClient, cleanup: AsyncExitStack, name: str, data: bytes) -> UUID:
-    response = await api.post("/documents", files={"file": (name, data)})
-    doc = UUID(response.raise_for_status().json()["document_id"])
-    path = f"/documents/{doc}"
-
-    async def remove() -> None:
-        (await api.delete(path)).raise_for_status()
-
-    cleanup.push_async_callback(remove)
-    return doc
-
-
-async def wait_indexed(api: httpx.AsyncClient, doc: UUID) -> None:
-    path = f"/documents/{doc}"
-    async with asyncio.timeout(150):
-        while True:
-            version = (await api.get(path)).raise_for_status().json()["versions"][0]
-            assert version["status"] != "failed", version
-            if version["status"] == "indexed":
-                return
-            await asyncio.sleep(0.5)
 
 
 def capture_rag_events(caplog: pytest.LogCaptureFixture, cleanup: AsyncExitStack) -> None:
