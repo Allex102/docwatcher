@@ -1,6 +1,6 @@
 # Merge with docker-compose.yml using Compose v2.24.4+.
 x-application: &application
-  image: docwatcher-backend:0.7.0
+  image: docwatcher-backend:1.0.0
   user: "1000:1000"
   environment:
     APP_ENV: production
@@ -19,7 +19,7 @@ x-background: &background
 
 services:
   frontend:
-    image: docwatcher-frontend:0.7.0
+    image: docwatcher-frontend:1.0.0
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
