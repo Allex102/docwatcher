@@ -114,6 +114,7 @@ class AdminUseCases:
                 raise Conflict
             # The new owner controls visibility for all versions.
             await tx.grants.clear(actor.tenant_id, document_id)
+            doc.organization_read = False
             doc.owner_id = recipient.user_id
             tx.audit.by(actor, "document.transferred_from", previous.user_id, resource=doc.id)
             tx.audit.by(actor, "document.transferred_to", recipient.user_id, resource=doc.id)

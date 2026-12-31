@@ -1,8 +1,8 @@
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StrictBool, StringConstraints, model_validator
 
 from docwatcher.access.dto import Recipient
 
@@ -29,3 +29,30 @@ class GrantInfo(BaseModel):
     recipient_id: UUID
     permission: Literal["read"] = "read"
     created_at: datetime
+    label: str
+
+
+class RecipientOption(BaseModel):
+    id: UUID
+    label: str
+
+
+class RecipientSearch(Input):
+    kind: Recipient
+    query: str = Field(default="", max_length=254, pattern=r"^[^\x00]*$")
+    for_group: StrictBool = False
+
+
+class AccessChange(Input):
+    document_ids: list[UUID] = Field(min_length=1, max_length=500)
+    kind: Literal["organization", "user", "group"]
+    recipient_id: UUID | None = None
+    enabled: StrictBool
+
+    @model_validator(mode="after")
+    def check_target(self) -> Self:
+        if len(set(self.document_ids)) != len(self.document_ids):
+            raise ValueError("Duplicate document")
+        if (self.kind == "organization") != (self.recipient_id is None):
+            raise ValueError("Specify a recipient only for a user or group")
+        return self

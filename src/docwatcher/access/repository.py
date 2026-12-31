@@ -1,12 +1,12 @@
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from docwatcher.infrastructure.repository import Repository
 from docwatcher.models import DocumentGrant, Group, GroupMember, Membership, User
 
-from .dto import Recipient
+from .dto import Recipient, RecipientOption
 
 
 class GroupRepository(Repository):
@@ -59,18 +59,54 @@ class GroupRepository(Repository):
 
 
 class GrantRepository(Repository):
+    async def recipients(
+        self, member: Membership, kind: Recipient, query: str, *, for_group: bool
+    ) -> list[RecipientOption]:
+        # Editors can share with known addresses without browsing the member directory.
+        if kind == "user":
+            stmt = (
+                select(User.id, User.email)
+                .join(Membership, Membership.user_id == User.id)
+                .where(
+                    Membership.tenant_id == member.tenant_id,
+                    Membership.blocked.is_(False),
+                    User.password_hash != "!",
+                )
+                .order_by(User.email)
+            )
+            if not for_group:
+                stmt = stmt.where(User.id != member.user_id)
+            elif member.role == "admin":
+                stmt = stmt.where(Membership.role.in_(["editor", "viewer"]))
+            if member.role == "editor":
+                stmt = stmt.where(func.lower(User.email) == query.lower())
+            else:
+                stmt = stmt.where(User.email.icontains(query, autoescape=True))
+        else:
+            stmt = (
+                select(Group.id, Group.name)
+                .where(
+                    Group.tenant_id == member.tenant_id,
+                    Group.name.icontains(query, autoescape=True),
+                )
+                .order_by(Group.name)
+            )
+        rows = await self.db.execute(stmt.limit(20))
+        return [RecipientOption(uid, label) for uid, label in rows.tuples()]
+
     async def grants(
         self, tenant: UUID, document: UUID, limit: int, offset: int
-    ) -> list[DocumentGrant]:
-        return list(
-            await self.db.scalars(
-                select(DocumentGrant)
-                .where(DocumentGrant.tenant_id == tenant, DocumentGrant.document_id == document)
-                .order_by(DocumentGrant.created_at.desc(), DocumentGrant.id)
-                .limit(limit)
-                .offset(offset)
-            )
+    ) -> list[tuple[DocumentGrant, str]]:
+        query = (
+            select(DocumentGrant, func.coalesce(User.email, Group.name))
+            .outerjoin(User, User.id == DocumentGrant.user_id)
+            .outerjoin(Group, Group.id == DocumentGrant.group_id)
+            .where(DocumentGrant.tenant_id == tenant, DocumentGrant.document_id == document)
+            .order_by(DocumentGrant.created_at.desc(), DocumentGrant.id)
+            .limit(limit)
+            .offset(offset)
         )
+        return list((await self.db.execute(query)).tuples())
 
     async def lock_recipient(self, tenant: UUID, kind: Recipient, recipient: UUID) -> bool:
         if kind == "user":
@@ -88,32 +124,40 @@ class GrantRepository(Repository):
             query = select(Group.id).where(Group.tenant_id == tenant, Group.id == recipient)
         return await self.db.scalar(query.with_for_update(read=True)) is not None
 
-    async def grant(self, tenant: UUID, document: UUID, kind: Recipient, recipient: UUID) -> bool:
-        created = await self.db.scalar(
+    async def grant(
+        self, tenant: UUID, documents: list[UUID], kind: Recipient, recipient: UUID
+    ) -> list[UUID]:
+        values = [
+            {
+                "tenant_id": tenant,
+                "document_id": doc,
+                "user_id": recipient if kind == "user" else None,
+                "group_id": recipient if kind == "group" else None,
+            }
+            for doc in documents
+        ]
+        stmt = (
             insert(DocumentGrant)
-            .values(
-                tenant_id=tenant,
-                document_id=document,
-                user_id=recipient if kind == "user" else None,
-                group_id=recipient if kind == "group" else None,
-            )
+            .values(values)
             .on_conflict_do_nothing()
-            .returning(DocumentGrant.id)
+            .returning(DocumentGrant.document_id)
         )
-        return created is not None
+        return list(await self.db.scalars(stmt))
 
-    async def revoke(self, tenant: UUID, document: UUID, kind: Recipient, recipient: UUID) -> bool:
+    async def revoke(
+        self, tenant: UUID, documents: list[UUID], kind: Recipient, recipient: UUID
+    ) -> list[UUID]:
         field = DocumentGrant.user_id if kind == "user" else DocumentGrant.group_id
-        removed = await self.db.scalar(
+        stmt = (
             delete(DocumentGrant)
             .where(
                 DocumentGrant.tenant_id == tenant,
-                DocumentGrant.document_id == document,
+                DocumentGrant.document_id.in_(documents),
                 field == recipient,
             )
-            .returning(DocumentGrant.id)
+            .returning(DocumentGrant.document_id)
         )
-        return removed is not None
+        return list(await self.db.scalars(stmt))
 
     async def clear(self, tenant: UUID, document: UUID) -> None:
         await self.db.execute(

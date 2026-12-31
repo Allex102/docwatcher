@@ -358,3 +358,20 @@ async def test_attachment_scoped_search_filters_other_readable_files(
     assert set(corpus.vector.search.await_args.args[2]) == {
         h.payload.run_id for h in corpus.hits[:2]
     }
+
+
+async def test_organization_access_and_history(corpus: Corpus, sharing: Sharing) -> None:
+    owner, viewer, policy, _ = sharing
+    api = corpus.api
+    auth, guest = headers(owner), headers(viewer)
+    change = {"document_ids": [str(policy)], "kind": "organization", "enabled": True}
+    (await api.put("documents/access", headers=auth, json=change)).raise_for_status()
+    corpus.vector.search.return_value = [corpus.hits[0]]
+    question = {"question": "Какой отпуск?"}
+    answer = await api.post("chat/completions", headers=guest, json=question)
+    assert answer.raise_for_status().json()["sources"]
+    assert len((await api.get("chat/history", headers=guest)).json()) == 1
+    change["enabled"] = False
+    (await api.put("documents/access", headers=auth, json=change)).raise_for_status()
+    assert (await api.get("chat/history", headers=guest)).json() == []
+    assert (await api.post("search", headers=guest, json={"query": "отпуск"})).json() == []

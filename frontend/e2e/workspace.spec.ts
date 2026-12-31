@@ -222,9 +222,7 @@ test('invited reader can open a shared file until access is revoked', async ({ p
   await guest.getByText('У меня есть приглашение').click()
   await guest.getByLabel('Код приглашения').fill(token)
   await guest.getByLabel('Пароль').fill('Only-for-tests-123!')
-  const me = guest.waitForResponse((resp) => resp.url().endsWith('/auth/me'))
   await guest.getByText('Присоединиться').click()
-  const reader = (await (await me).json()).user_id
   await expect(guest.getByText('Что хотите узнать из документов?')).toBeVisible()
   await expect(guest.getByRole('link', { name: 'Управление' })).toHaveCount(0)
   await page.getByRole('link', { name: 'Документы' }).click()
@@ -235,8 +233,12 @@ test('invited reader can open a shared file until access is revoked', async ({ p
   })
   await expect(page.locator('pre')).toHaveText('Общий документ')
   await page.getByRole('button', { name: 'Доступ', exact: true }).click()
-  await page.getByPlaceholder('UUID получателя').fill(reader)
+  await page.getByLabel('Участник').selectOption({ label: email })
+  page.once('dialog', (d) => d.accept())
   await page.getByText('Предоставить доступ').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Доступ', exact: true }).click()
+  await expect(page.getByRole('group', { name: email, exact: true })).toBeVisible()
   await expect(page.getByText('Отозвать', { exact: true })).toBeVisible()
   await guest.goto(page.url())
   await expect(guest.locator('pre')).toHaveText('Общий документ')
@@ -318,6 +320,7 @@ test('chat uploads a batch and waits until all selected files are indexed', asyn
           .postDataBuffer()
           ?.toString()
           .match(/filename="([^"]+)"/)?.[1] ?? ''
+      expect(req.postDataBuffer()?.toString()).toContain('name="organization_read"')
       uploads.push(filename)
       if (filename === 'broken.pdf') return route.fulfill({ status: 415, json: {} })
       return route.fulfill({
@@ -349,8 +352,12 @@ test('chat uploads a batch and waits until all selected files are indexed', asyn
   await chooser.setInputFiles(Array.from({ length: 6 }, (_, i) => file(i + '.txt')))
   await expect(modal.getByRole('alert')).toContainText('до пяти файлов')
   expect(uploads).toEqual([])
+  const share = modal.getByLabel('Открыть всей организации при загрузке')
+  await expect(share).not.toBeChecked()
+  await share.check()
   await chooser.setInputFiles(['first.txt', 'broken.pdf', 'second.txt'].map(file))
   await expect(modal.getByRole('alert')).toContainText('broken.pdf')
+  await expect(share).not.toBeChecked()
   await expect(modal.getByText(/Идёт индексация/)).toHaveCount(2)
   await expect(done).toBeDisabled()
   indexed = true
@@ -359,4 +366,96 @@ test('chat uploads a batch and waits until all selected files are indexed', asyn
   await page.getByLabel('Вопрос', { exact: true }).fill('Сравни')
   await page.getByLabel('Отправить').click()
   await expect(page.getByText('Оба файла обработаны.')).toBeVisible()
+})
+
+test('owner shares a selection by email and revokes organization access independently', async ({
+  page,
+  request,
+}) => {
+  test.skip(!process.env.LIVE_API, 'Requires an isolated test API and creates a tenant')
+  const password = 'Only-for-tests-123!'
+  const email = 'owner' + Date.now() + '@example.org'
+  const reader = 'reader' + Date.now() + '@example.org'
+  const owner = await (
+    await request.post('/api/v1/auth/register', {
+      data: { email, password, tenant_name: 'Sharing' },
+    })
+  ).json()
+  const headers = { Authorization: 'Bearer ' + owner.access_token }
+  const invite = await (
+    await request.post('/api/v1/admin/invitations', {
+      headers,
+      data: { email: reader, role: 'viewer' },
+    })
+  ).json()
+  const viewer = await (
+    await request.post('/api/v1/auth/accept-invite', { data: { token: invite.token, password } })
+  ).json()
+  async function visible() {
+    const res = await request.get('/api/v1/documents', {
+      headers: { Authorization: 'Bearer ' + viewer.access_token },
+    })
+    expect(res.ok()).toBeTruthy()
+    return (await res.json()).map((doc: { title: string }) => doc.title).sort()
+  }
+  for (const name of ['one.txt', 'two.txt']) {
+    const res = await request.post('/api/v1/documents', {
+      headers,
+      multipart: { file: { name, mimeType: 'text/plain', buffer: Buffer.from(name) } },
+    })
+    expect(res.ok()).toBeTruthy()
+  }
+  expect(await visible()).toEqual([])
+  await page.goto('/')
+  await page.getByLabel('ID организации').fill(owner.tenant_id)
+  await page.getByLabel('Электронная почта').fill(email)
+  await page.getByLabel('Пароль').fill(password)
+  await page.getByText('Войти').click()
+  await page.getByRole('link', { name: 'Документы' }).click()
+  await page.getByLabel('Выбрать one.txt').check()
+  await page.getByRole('button', { name: 'Доступ · 1' }).click()
+  const modal = page.getByRole('dialog')
+  await modal.getByLabel('Поиск получателя').fill(reader)
+  await modal.getByLabel('Участник').selectOption({ label: reader })
+  page.on('dialog', (d) => d.accept())
+  await modal.getByText('Предоставить доступ').click()
+  await expect(modal).toHaveCount(0)
+  expect(await visible()).toEqual(['one.txt'])
+  for (const action of ['Предоставить доступ', 'Отозвать разрешение']) {
+    await page.getByText('Выбрать все мои документы').click()
+    await page.getByText('Доступ · 2').click()
+    await modal.getByLabel('Получатель', { exact: true }).selectOption('organization')
+    await modal.getByText(action).click()
+    await expect(modal).toHaveCount(0)
+    expect(await visible()).toEqual(
+      action === 'Предоставить доступ' ? ['one.txt', 'two.txt'] : ['one.txt'],
+    )
+  }
+  await page.getByRole('link', { name: 'Управление' }).click()
+  await page.getByRole('button', { name: 'Группы' }).click()
+  await page.getByPlaceholder('Название группы').fill('Review')
+  await page.getByText('Создать', { exact: true }).click()
+  await page.getByText('Состав', { exact: true }).click()
+  await modal.getByLabel('Участник').selectOption({ label: reader })
+  await modal.getByRole('button', { name: 'Добавить' }).click()
+  await expect(modal.getByText('Исключить').first()).toBeVisible()
+  await page.keyboard.press('Escape')
+  await page.getByRole('link', { name: 'Документы' }).click()
+  await page.getByLabel('Выбрать two.txt').check()
+  await page.getByRole('button', { name: 'Доступ · 1' }).click()
+  await modal.getByLabel('Получатель', { exact: true }).selectOption('group')
+  await modal.getByLabel('Группа', { exact: true }).selectOption({ label: 'Review' })
+  await modal.getByText('Предоставить доступ').click()
+  await expect(modal).toHaveCount(0)
+  expect(await visible()).toEqual(['one.txt', 'two.txt'])
+  await page.getByLabel('Открыть всей организации при загрузке').check()
+  await page
+    .locator('input[type=file]')
+    .setInputFiles({ name: 'shared.txt', mimeType: 'text/plain', buffer: Buffer.from('shared') })
+  await expect(page.locator('pre')).toHaveText('shared')
+  expect(await visible()).toEqual(['one.txt', 'shared.txt', 'two.txt'])
+  await page.getByRole('button', { name: 'Доступ', exact: true }).click()
+  await modal.getByText('Отключить', { exact: true }).click()
+  await expect(modal).toHaveCount(0)
+  expect(await visible()).toEqual(['one.txt', 'two.txt'])
 })

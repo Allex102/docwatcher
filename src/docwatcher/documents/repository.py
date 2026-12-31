@@ -1,7 +1,7 @@
 from datetime import timedelta
 from uuid import UUID
 
-from sqlalchemy import Select, and_, delete, func, select, update
+from sqlalchemy import ColumnElement, Select, and_, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,6 +44,18 @@ class DocumentRepository:
             raise DocumentNotFound
         return doc
 
+    async def lock_owned(self, ids: list[UUID]) -> list[Document]:
+        # Use the same lock order for overlapping batches.
+        query = (
+            self.owned.where(Document.id.in_(ids), Document.deleting.is_(False))
+            .order_by(Document.id)
+            .with_for_update()
+        )
+        docs = list(await self.session.scalars(query))
+        if len(docs) != len(ids):
+            raise DocumentNotFound
+        return docs
+
     async def readable_document(self, doc_id: UUID) -> Document:
         doc = await self.session.scalar(
             select(Document).where(Document.id == doc_id, readable(self.tenant, self.owner))
@@ -51,6 +63,13 @@ class DocumentRepository:
         if doc is None:
             raise DocumentNotFound
         return doc
+
+    def _preference_match(self) -> ColumnElement[bool]:
+        return and_(
+            DocumentPreference.document_id == Document.id,
+            DocumentPreference.tenant_id == self.tenant,
+            DocumentPreference.user_id == self.owner,
+        )
 
     async def list_documents(
         self, limit: int, offset: int, folder_id: UUID | None, favorites: bool, title: str | None
@@ -69,11 +88,7 @@ class DocumentRepository:
             select(Document, DocumentVersion, DocumentPreference)
             .outerjoin(
                 DocumentPreference,
-                and_(
-                    DocumentPreference.document_id == Document.id,
-                    DocumentPreference.tenant_id == self.tenant,
-                    DocumentPreference.user_id == self.owner,
-                ),
+                self._preference_match(),
             )
             .outerjoin(DocumentVersion, DocumentVersion.id == latest_id)
             .where(readable(self.tenant, self.owner))
@@ -81,13 +96,30 @@ class DocumentRepository:
             .limit(limit)
             .offset(offset)
         )
+        query = self._filter(query, folder_id, favorites, title)
+        return list((await self.session.execute(query)).tuples())
+
+    def _filter[T: tuple[object, ...]](
+        self, query: Select[T], folder_id: UUID | None, favorites: bool, title: str | None
+    ) -> Select[T]:
         if favorites:
             query = query.where(DocumentPreference.favorite.is_(True))
         if folder_id:
             query = query.where(DocumentPreference.folder_id == folder_id)
         if title:
             query = query.where(Document.title.icontains(title, autoescape=True))
-        return list((await self.session.execute(query)).tuples())
+        return query
+
+    async def owned_ids(
+        self, folder_id: UUID | None, favorites: bool, title: str | None
+    ) -> list[UUID]:
+        query = self.owned.with_only_columns(Document.id).where(Document.deleting.is_(False))
+        if favorites or folder_id:
+            query = query.join(DocumentPreference, self._preference_match())
+        # One extra row tells the client to narrow the selection before editing.
+        return list(
+            await self.session.scalars(self._filter(query, folder_id, favorites, title).limit(501))
+        )
 
     def _folders(self) -> Select[tuple[DocumentFolder]]:
         return select(DocumentFolder).where(

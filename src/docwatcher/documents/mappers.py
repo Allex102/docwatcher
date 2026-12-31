@@ -26,6 +26,7 @@ def summary(
         doc.created_at,
         version_data(latest) if latest else None,
         bool(pref and pref.favorite),
+        doc.organization_read,
         pref.folder_id if pref else None,
     )
 
@@ -41,6 +42,7 @@ def details(
         doc.created_at,
         items[0] if items else None,
         bool(pref and pref.favorite),
+        doc.organization_read,
         pref.folder_id if pref else None,
         items,
     )

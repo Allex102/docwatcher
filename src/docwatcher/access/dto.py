@@ -18,3 +18,10 @@ class GrantInfo:
     kind: Recipient
     recipient_id: UUID
     created_at: datetime
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class RecipientOption:
+    id: UUID
+    label: str

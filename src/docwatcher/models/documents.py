@@ -43,6 +43,7 @@ class Document(Record, Base):
     tenant_id: Mapped[UUID]
     owner_id: Mapped[UUID]
     title: Mapped[str]
+    organization_read: Mapped[bool] = mapped_column(server_default="false")
     deleting: Mapped[bool] = mapped_column(server_default="false")
     delete_bucket: Mapped[str | None]
     delete_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

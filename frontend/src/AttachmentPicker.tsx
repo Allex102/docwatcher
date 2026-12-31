@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { useMutation, useQueries } from '@tanstack/react-query'
 import { UploadCloud, X } from 'lucide-react'
 import { api, ApiError, cache, uploadDocument, type Schema } from './api'
+import { UploadVisibility } from './Sharing'
 import { FileName, Modal, useList } from './ui'
 
 export type Attachment = Pick<Schema['Summary'], 'id' | 'title'>
@@ -91,11 +92,14 @@ export function AttachmentPicker({
   const [search, setSearch] = useState('')
   const filter = search.trim()
   const input = useRef<HTMLInputElement>(null)
+  const [shared, setShared] = useState(false)
   const [uploaded, setUploaded] = useState<string[]>([])
   const [errors, setErrors] = useState<string[]>([])
   const upload = useMutation({
-    mutationFn: (batch: File[]) => Promise.allSettled(batch.map((file) => uploadDocument(file))),
+    mutationFn: (batch: File[]) =>
+      Promise.allSettled(batch.map((file) => uploadDocument(file, undefined, shared))),
     onSuccess: (results, batch) => {
+      setShared(false)
       const added: Attachment[] = []
       const failed: string[] = []
       results.forEach((result, index) => {
@@ -148,6 +152,7 @@ export function AttachmentPicker({
         />
         {canUpload && (
           <>
+            <UploadVisibility shared={shared} setShared={setShared} disabled={upload.isPending} />
             <input
               type="file"
               hidden

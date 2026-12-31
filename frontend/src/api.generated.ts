@@ -456,6 +456,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/documents/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Изменить доступ к выбранным документам */
+        put: operations["change_access_api_v1_documents_access_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/documents/access/recipients": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Найти получателя доступа */
+        post: operations["recipients_api_v1_documents_access_recipients_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/documents/access/owned": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Свои документы по фильтру (до 501 ID) */
+        get: operations["owned_ids_api_v1_documents_access_owned_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/documents": {
         parameters: {
             query?: never;
@@ -769,6 +820,20 @@ export interface components {
              */
             password: string;
         };
+        /** AccessChange */
+        AccessChange: {
+            /** Document Ids */
+            document_ids: string[];
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "organization" | "user" | "group";
+            /** Recipient Id */
+            recipient_id?: string | null;
+            /** Enabled */
+            enabled: boolean;
+        };
         /**
          * Answer
          * @description Ответ на вопрос пользователя с проверенными цитатами.
@@ -821,6 +886,11 @@ export interface components {
              * Format: binary
              */
             file: string;
+            /**
+             * Organization Read
+             * @default false
+             */
+            organization_read: boolean;
         };
         /** CaseResult */
         CaseResult: {
@@ -940,6 +1010,8 @@ export interface components {
             latest_version: components["schemas"]["Version"] | null;
             /** Favorite */
             favorite: boolean;
+            /** Organization Read */
+            organization_read: boolean;
             /** Folder Id */
             folder_id: string | null;
             /** Versions */
@@ -1161,6 +1233,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Label */
+            label: string;
         };
         /** GroupInfo */
         GroupInfo: {
@@ -1516,6 +1590,34 @@ export interface components {
              */
             question: string;
         };
+        /** RecipientOption */
+        RecipientOption: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Label */
+            label: string;
+        };
+        /** RecipientSearch */
+        RecipientSearch: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "user" | "group";
+            /**
+             * Query
+             * @default
+             */
+            query: string;
+            /**
+             * For Group
+             * @default false
+             */
+            for_group: boolean;
+        };
         /** Refresh */
         Refresh: {
             /**
@@ -1629,6 +1731,8 @@ export interface components {
             latest_version: components["schemas"]["Version"] | null;
             /** Favorite */
             favorite: boolean;
+            /** Organization Read */
+            organization_read: boolean;
             /** Folder Id */
             folder_id: string | null;
         };
@@ -2646,6 +2750,103 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    change_access_api_v1_documents_access_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessChange"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    recipients_api_v1_documents_access_recipients_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecipientSearch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecipientOption"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    owned_ids_api_v1_documents_access_owned_get: {
+        parameters: {
+            query?: {
+                folder_id?: string | null;
+                favorites?: boolean;
+                title?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string[];
+                };
             };
             /** @description Validation Error */
             422: {
