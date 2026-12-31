@@ -1,0 +1,42 @@
+# Merge with docker-compose.yml using Compose v2.24.4+.
+x-application: &application
+  image: docwatcher-backend:0.7.0
+  user: "1000:1000"
+  environment:
+    APP_ENV: production
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+
+x-background: &background
+  <<: *application
+  healthcheck:
+    test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:9101/metrics', timeout=4)"]
+    interval: 10s
+    start_period: 30s
+    timeout: 5s
+    retries: 5
+
+services:
+  frontend:
+    image: docwatcher-frontend:0.7.0
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+  backend:
+    <<: *application
+    volumes: !reset []
+    build:
+      target: release
+    environment:
+      APP_ENV: production
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY before release}
+  publisher:
+    <<: *background
+    volumes: !reset []
+  worker:
+    <<: *background
+    volumes: !reset []
+  indexer:
+    <<: *background
+    volumes: !reset []

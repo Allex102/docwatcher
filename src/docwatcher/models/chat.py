@@ -22,6 +22,7 @@ class ChatTurn(Record, Base):
     tenant_id: Mapped[UUID]
     owner_id: Mapped[UUID]
     question: Mapped[str]
+    reply_to: Mapped[UUID | None]
     # Include every document shown to the model, even if it wasn't cited.
     documents: Mapped[list[str]] = mapped_column(JSONB().with_variant(JSON(), "sqlite"))
     response: Mapped[dict[str, Any]] = mapped_column(JSON)

@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -52,5 +53,25 @@ class HistoryItem(BaseModel):
 
     id: UUID = Field(description="Идентификатор записи")
     created_at: datetime = Field(description="Дата и время создания")
+    reply_to: UUID | None = None
     question: str = Field(description="Вопрос пользователя")
     response: Answer = Field(description="Сохранённый ответ с цитатами")
+
+
+class ChatProgress(BaseModel):
+    type: Literal["progress"] = "progress"
+    stage: str
+    count: int
+
+
+class ChatResult(BaseModel):
+    type: Literal["answer"] = "answer"
+    turn_id: UUID
+    response: Answer
+
+
+class ChatError(BaseModel):
+    type: Literal["error"] = "error"
+    status: int
+    code: str
+    request_id: str

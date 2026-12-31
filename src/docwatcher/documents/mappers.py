@@ -1,5 +1,5 @@
 from docwatcher.dto.documents import DocumentDetails, DocumentSummary, VersionData
-from docwatcher.models import Document, DocumentVersion
+from docwatcher.models import Document, DocumentPreference, DocumentVersion
 
 
 def version_data(version: DocumentVersion) -> VersionData:
@@ -16,11 +16,31 @@ def version_data(version: DocumentVersion) -> VersionData:
     )
 
 
-def summary(doc: Document) -> DocumentSummary:
-    return DocumentSummary(doc.id, doc.owner_id, doc.title, doc.created_at)
+def summary(
+    doc: Document, latest: DocumentVersion | None, pref: DocumentPreference | None
+) -> DocumentSummary:
+    return DocumentSummary(
+        doc.id,
+        doc.owner_id,
+        doc.title,
+        doc.created_at,
+        version_data(latest) if latest else None,
+        bool(pref and pref.favorite),
+        pref.folder_id if pref else None,
+    )
 
 
-def details(doc: Document, versions: list[DocumentVersion]) -> DocumentDetails:
+def details(
+    doc: Document, versions: list[DocumentVersion], pref: DocumentPreference | None
+) -> DocumentDetails:
+    items = [version_data(v) for v in versions]
     return DocumentDetails(
-        doc.id, doc.owner_id, doc.title, doc.created_at, [version_data(v) for v in versions]
+        doc.id,
+        doc.owner_id,
+        doc.title,
+        doc.created_at,
+        items[0] if items else None,
+        bool(pref and pref.favorite),
+        pref.folder_id if pref else None,
+        items,
     )

@@ -101,6 +101,7 @@ def test_application_and_repositories_do_not_import_http_contracts() -> None:
             "administration",
             "audit",
             "documents",
+            "evaluation",
             "indexing",
             "ingestion",
             "rag",

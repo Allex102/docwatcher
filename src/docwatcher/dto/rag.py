@@ -16,6 +16,17 @@ class Result:
     chunk_count: int = 1
 
 
+@dataclass(frozen=True)
+class RAGRun:
+    """Keep the original ranking separate from the prompt after token budgeting."""
+
+    answer: Answer
+    ranked: list[Result]
+    context: list[Passage]
+    included: list[Result]
+    turn_id: UUID | None = None
+
+
 @dataclass
 class GeneratedAnswer:
     answer: Answer

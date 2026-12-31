@@ -1,43 +1,18 @@
 """Fixed retrieval corpus and binary relevance judgments, independent of generation."""
 
 from collections.abc import Hashable, Iterable
-from dataclasses import dataclass
 from io import BytesIO
-from itertools import islice
-from math import log2
 from statistics import mean
 
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+from docwatcher.evaluation.metrics import Scores, score_at_k
 from tests.support.rag_quality import DOCUMENTS
 
 
-@dataclass(frozen=True)
-class Scores:
-    recall: float
-    precision: float
-    reciprocal_rank: float
-    ndcg: float
-
-
 def score_at_five[K: Hashable](ranked: Iterable[K], relevant: set[K]) -> Scores:
-    """A repeated source consumes a position but cannot earn relevance twice."""
-    if not relevant:
-        raise ValueError("Score only queries with known sources")
-    seen: set[K] = set()
-    ranks = []
-    for rank, source in enumerate(islice(ranked, 5), 1):
-        if source in relevant and source not in seen:
-            seen.add(source)
-            ranks.append(rank)
-    ideal = sum(1 / log2(r + 1) for r in range(1, min(len(relevant), 5) + 1))
-    return Scores(
-        recall=len(ranks) / len(relevant),
-        precision=len(ranks) / 5,
-        reciprocal_rank=1 / ranks[0] if ranks else 0,
-        ndcg=sum(1 / log2(r + 1) for r in ranks) / ideal,
-    )
+    return score_at_k(ranked, relevant, 5)
 
 
 def report(scores: list[Scores]) -> str:
