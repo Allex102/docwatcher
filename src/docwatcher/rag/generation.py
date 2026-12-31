@@ -7,7 +7,13 @@ from docwatcher.config import Settings
 from docwatcher.dto.rag import GeneratedAnswer, Neighbors
 from docwatcher.dto.search import Answer, HistoryItem, Passage, QueryText
 from docwatcher.exceptions import LLMUnavailable
-from docwatcher.llm.contracts import Claim, Completion, EvidenceSelection, SentenceSelection
+from docwatcher.llm.contracts import (
+    Claim,
+    Completion,
+    EvidenceSelection,
+    MultiDocumentSelection,
+    SentenceSelection,
+)
 from docwatcher.llm.progress import notify
 from docwatcher.llm.provider import LanguageModel, TokenTotals
 
@@ -127,6 +133,7 @@ class Generator:
                 prompt = messages(question, context, summarize=summarize)
                 schema = Completion.model_json_schema()
                 choices: list[Claim] = []
+                multiple = len({p.document_id for p in context}) > 1
                 with measure(timings, "llm_ms"):
                     for attempt in range(2):
                         output = await self.model.complete(prompt, schema)
@@ -139,14 +146,23 @@ class Generator:
                             answer = selected_answer(output.content, choices, context)
                         else:
                             answer = validate_answer(output.content, context, extractive=extractive)
-                        if attempt or answer.reason != "invalid_citation":
+                        numeric = multiple and answer.reason == "numeric_mismatch"
+                        if attempt or (answer.reason != "invalid_citation" and not numeric):
                             break
                         # Retry within the original deadline, without replaying untrusted output.
-                        if prepared is not None and answer.citation_issue == "quote_not_found":
+                        if numeric or (
+                            prepared is not None and answer.citation_issue == "quote_not_found"
+                        ):
                             choices = sentence_choices(context)
+                        if numeric and not choices:
+                            break  # Only server-owned verbatim excerpts can replace a rejected number.
                         if choices:
-                            prompt = sentence_messages(question, choices, summarize=summarize)
-                            schema = SentenceSelection.model_json_schema()
+                            prompt = sentence_messages(
+                                question, choices, context, summarize=summarize
+                            )
+                            schema = (
+                                MultiDocumentSelection if multiple else SentenceSelection
+                            ).model_json_schema()
                         else:
                             prompt = messages(question, context, summarize=summarize)
                             prompt[0]["content"] += (
@@ -157,9 +173,10 @@ class Generator:
                             )
                         if await self.model.count_tokens(prompt) > self.budget:
                             break
-                        retry_issue = answer.citation_issue
+                        retry_issue = "numeric_mismatch" if numeric else answer.citation_issue
                         notify("retry")
-                if answer.has_conflict and len(answer.sources) > 2:
+                # A sentence selection already chose the evidence and has no raw claims.
+                if not choices and answer.has_conflict and len(answer.sources) > 2:
                     with measure(timings, "conflict_review_ms"):
                         answer, review_status = await self._review_conflict(
                             question, context, output.content, answer, extractive, tokens

@@ -127,4 +127,31 @@ async def test_severny_corpus(documents: Corpus) -> None:
                 failures.append(f"{case} missing_fact={fact}")
                 continue
             print(f"{case} citations={len(answer.sources)} OK")
+        comparison = await api.post(
+            "/chat/completions",
+            json={
+                "question": "Сравни требования к резервному копированию в документах СВ-044 и СВ-094. "
+                "Укажи ответственных, сроки исполнения и различия.",
+                "document_ids": [str(ids[44]), str(ids[94])],
+                "mode": "hybrid",
+                "rerank": True,
+                "agentic": True,
+            },
+        )
+        answer = Answer.model_validate(comparison.raise_for_status().json())
+        expected = {ids[44]: ("одного рабочего дня", 44), ids[94]: ("ИТ-отдел", 94)}
+        if answer.insufficient_context or answer.has_conflict:
+            failures.append(f"comparison reason={answer.reason} conflict={answer.has_conflict}")
+        elif any(
+            s.document_id not in expected
+            or s.score_type != "document"
+            or s.quote not in documents[expected[s.document_id][1]][2]
+            for s in answer.sources
+        ):
+            failures.append("comparison incorrect_source")
+        else:
+            for doc, (fact, num) in expected.items():
+                if not any(s.document_id == doc and fact in s.quote for s in answer.sources):
+                    failures.append(f"comparison СВ-{num:03} missing_fact={fact}")
+        print(f"СВ-044 + СВ-094 citations={len(answer.sources)}")
         assert not failures, failures

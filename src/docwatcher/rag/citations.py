@@ -4,7 +4,7 @@ import re
 from unicodedata import normalize
 
 from docwatcher.dto.search import Answer, Citation, CitationIssue, Passage, RefusalReason
-from docwatcher.llm.contracts import Claim, Completion, SentenceSelection
+from docwatcher.llm.contracts import Claim, Completion, MultiDocumentSelection, SentenceSelection
 
 # Prefer dates to decimal numbers. Keep the unit attached to its value so
 # exchanging two amounts or percentages doesn't validate just the digits.
@@ -141,14 +141,20 @@ def sentence_choices(context: list[Passage]) -> list[Claim]:
 def selected_answer(raw: str, choices: list[Claim], context: list[Passage]) -> Answer:
     """Only complete, server-owned excerpts may enter the response on this retry."""
     try:
-        ids = SentenceSelection.model_validate_json(raw).ids
+        multiple = len({p.document_id for p in context}) > 1
+        schema = MultiDocumentSelection if multiple else SentenceSelection
+        selection = schema.model_validate_json(raw)
+        ids = selection.ids
     except ValueError:
         return abstain("invalid_response")
     if len(set(ids)) != len(ids):
         return abstain("invalid_response")
     if any(i < 1 or i > len(choices) for i in ids):
         return abstain("invalid_citation", "source_out_of_range")
-    completion = Completion(claims=[choices[i - 1] for i in ids], has_conflict=False)
+    completion = Completion(
+        claims=[choices[i - 1] for i in ids],
+        has_conflict=isinstance(selection, MultiDocumentSelection) and selection.has_conflict,
+    )
     return validate_answer(completion.model_dump_json(), context, extractive=True)
 
 

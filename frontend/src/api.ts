@@ -135,6 +135,12 @@ export async function api<T = void>(
   const res = await request(path, method, body, signal)
   return res.status === 204 ? (undefined as T) : res.json()
 }
+export function uploadDocument(file: File, id?: string) {
+  if (file.size > 20 * 1024 * 1024) return Promise.reject<Schema['Version']>(new ApiError(413))
+  const data = new FormData()
+  data.set('file', file)
+  return api<Schema['Version']>(id ? '/documents/' + id + '/versions' : '/documents', 'POST', data)
+}
 export function useData<T>(path: string, enabled = true) {
   return useQuery({
     queryKey: [path],

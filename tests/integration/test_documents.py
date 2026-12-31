@@ -1239,6 +1239,8 @@ async def test_vector_chat_waits_for_document_writer(
             question: str,
             passages: list[Passage],
             *,
+            prepared: list[Passage] | None = None,
+            summarize: bool = False,
             extractive: bool = False,
             adjacent: Neighbors | None = None,
             timings: dict[str, float] | None = None,

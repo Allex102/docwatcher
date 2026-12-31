@@ -153,6 +153,12 @@ class Search(Filters):
 class Question(Filters):
     """Запрос на генерацию ответа по документам."""
 
+    document_ids: tuple[UUID, ...] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=5,
+        description="Ограничить чат выбранными документами. Вместо document_id.",
+    )
     reply_to: UUID | None = Field(
         default=None, description="Продолжить свой доступный диалог с указанного ответа"
     )
@@ -163,7 +169,7 @@ class Question(Filters):
         default=None, description="Две версии указанного документа для сравнения"
     )
     summarize: bool = Field(
-        default=False, strict=True, description="Краткая выжимка выбранного документа целиком"
+        default=False, strict=True, description="Краткая выжимка выбранных документов целиком"
     )
     extractive: bool = Field(
         default=False, strict=True, description="Вернуть только дословные цитаты"
@@ -174,10 +180,14 @@ class Question(Filters):
 
     @model_validator(mode="after")
     def check_task(self) -> Self:
+        if self.document_ids and (
+            self.document_id is not None or len(set(self.document_ids)) != len(self.document_ids)
+        ):
+            raise ValueError("Use either document_id or distinct document_ids")
         if self.summarize and (
             not self.whole_document or self.extractive or self.reply_to is not None
         ):
-            raise ValueError("Summary requires a single full document without history or extracts")
+            raise ValueError("Summary requires full documents without history or extracts")
         if self.compare_versions is not None:
             if not self.agentic or self.document_id is None:
                 raise ValueError("compare_versions requires agentic and document_id")
@@ -188,7 +198,7 @@ class Question(Filters):
     @property
     def whole_document(self) -> bool:
         return (
-            self.document_id is not None
+            (self.document_id is not None or self.document_ids is not None)
             and self.compare_versions is None
             and self.page_from is None
             and self.page_to is None

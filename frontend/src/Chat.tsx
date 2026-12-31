@@ -13,10 +13,10 @@ import {
   Search,
   SlidersHorizontal,
   Square,
-  X,
 } from 'lucide-react'
 import { api, ApiError, cache, chatStream, type Schema } from './api'
 import { CopyText, date, Feedback, FileName, Modal, useList } from './ui'
+import { AttachmentPicker, Attachments, type Attachment } from './AttachmentPicker'
 import { Orb } from './Orb'
 import { Reader } from './Reader'
 
@@ -25,9 +25,10 @@ type Profile = 'semantic' | 'advanced' | 'agentic' | 'extractive' | 'summary'
 export function question(
   text: string,
   mode: Profile,
-  document_id?: string,
+  scope?: string | string[],
   compare_versions?: [number, number],
 ): Schema['Question'] {
+  const files = typeof scope === 'string' ? [scope] : (scope ?? [])
   const agentic = mode === 'agentic' || !!compare_versions
   const hybrid = agentic || mode === 'advanced'
   return {
@@ -38,7 +39,8 @@ export function question(
     agentic,
     summarize: mode === 'summary' && !compare_versions,
     extractive: mode === 'extractive',
-    document_id,
+    document_id: files.length === 1 ? files[0] : undefined,
+    document_ids: files.length > 1 ? files : undefined,
     compare_versions,
   }
 }
@@ -128,30 +130,15 @@ export function Answer({ answer }: { answer: Schema['Answer'] }) {
     </article>
   )
 }
-function Picker({ select, close }: { select: (d: Schema['Summary']) => void; close: () => void }) {
-  const { rows, controls } = useList<Schema['Summary']>('/documents')
-  return (
-    <Modal title="Выберите источник" close={close}>
-      <div className="stack">
-        {rows.map((d) => (
-          <button key={d.id} onClick={() => select(d)}>
-            <FileName name={d.title} />
-          </button>
-        ))}
-        {controls}
-        <Link className="link" to="/documents">
-          Загрузить документ
-        </Link>
-      </div>
-    </Modal>
-  )
-}
-const summaryText = 'Кратко изложи основные положения документа.'
+const summaryText = 'Кратко изложи основные положения выбранных документов.'
+const comparisonText =
+  'В чём различаются требования к срокам и ответственным в выбранных документах?'
 const ideas = [
   { title: 'Сделать выжимку', text: summaryText, Icon: FileText, summary: true },
   {
     title: 'Найти различия',
-    text: 'В чём различаются требования к срокам и ответственным в документах?',
+    text: comparisonText,
+    comparison: true,
     Icon: Lightbulb,
   },
   {
@@ -199,9 +186,9 @@ export function Chat({
   const [mode, setMode] = useState<Profile>(compare ? 'agentic' : 'semantic')
   const [text, setText] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
-  const [picked, setPicked] = useState<Schema['Summary']>()
-  const [choosing, setChoosing] = useState<'pick' | 'summary' | null>(null)
-  const target = doc ?? picked
+  const [picked, setPicked] = useState<Attachment[]>([])
+  const [choosing, setChoosing] = useState<'pick' | 'summary' | 'compare' | null>(null)
+  const files = doc ? [doc] : picked
   const [turns, setTurns] = useState<Turn[]>(history)
   const [progress, setProgress] = useState('')
   const controller = useRef<AbortController | null>(null)
@@ -245,9 +232,9 @@ export function Chat({
     },
   })
   const initial = !doc && !turns.length && !ask.isPending
-  function selectDoc(next?: Schema['Summary']) {
+  function selectDocs(next: Attachment[]) {
     setPicked(next)
-    if (!next && mode === 'summary') setMode('semantic')
+    if (!next.length && mode === 'summary') setMode('semantic')
     setTurns([])
     ask.reset()
   }
@@ -285,7 +272,7 @@ export function Chat({
               type="button"
               className="link"
               disabled={ask.isPending}
-              onClick={() => selectDoc(picked)}
+              onClick={() => selectDocs(picked)}
             >
               Новый диалог
             </button>
@@ -297,11 +284,23 @@ export function Chat({
             e.preventDefault()
             if (text.trim() && !ask.isPending)
               ask.mutate({
-                ...question(text, mode, target?.id, compare),
+                ...question(
+                  text,
+                  mode,
+                  files.map((d) => d.id),
+                  compare,
+                ),
                 reply_to: mode === 'summary' ? undefined : turns.at(-1)?.id,
               })
           }}
         >
+          {!doc && (
+            <Attachments
+              files={picked}
+              disabled={ask.isPending}
+              remove={(id) => selectDocs(picked.filter((d) => d.id !== id))}
+            />
+          )}
           <textarea
             ref={input}
             aria-label="Вопрос"
@@ -323,10 +322,11 @@ export function Chat({
                 type="button"
                 className="plain pick"
                 disabled={ask.isPending}
-                onClick={() => (picked ? selectDoc() : setChoosing('pick'))}
+                onClick={() => setChoosing('pick')}
+                aria-label="Прикрепить документы"
               >
-                {picked ? <X /> : <Paperclip />}
-                <span>{picked?.title ?? 'Все документы'}</span>
+                <Paperclip />
+                <span>{picked.length ? 'Выбрано · ' + picked.length : 'Все документы'}</span>
               </button>
             )}
             <select
@@ -338,7 +338,7 @@ export function Chat({
                 if (e.target.value === 'summary' && !text.trim()) setText(summaryText)
               }}
             >
-              {target && !compare && <option value="summary">Выжимка</option>}
+              {files.length > 0 && !compare && <option value="summary">Выжимка</option>}
               <option value="semantic">Обычный RAG</option>
               <option value="advanced">Advanced RAG</option>
               <option value="agentic">Agentic RAG</option>
@@ -366,12 +366,16 @@ export function Chat({
         </form>
         {initial && (
           <div className="starters">
-            {ideas.map(({ title, text, Icon, summary }) => (
+            {ideas.map(({ title, text, Icon, summary, comparison }) => (
               <button
                 key={title}
                 onClick={() => {
+                  if (comparison && files.length < 2) {
+                    setChoosing('compare')
+                    return
+                  }
                   if (summary) {
-                    if (!target) {
+                    if (!files.length) {
                       setChoosing('summary')
                       return
                     }
@@ -391,9 +395,17 @@ export function Chat({
           </div>
         )}
         {choosing && (
-          <Picker
-            select={(d) => {
-              selectDoc(d)
+          <AttachmentPicker
+            canUpload={me.role !== 'viewer'}
+            files={picked}
+            minimum={choosing === 'compare' ? 2 : choosing === 'summary' ? 1 : 0}
+            select={(next) => {
+              if (next.length !== picked.length || next.some((d, i) => d.id !== picked[i].id))
+                selectDocs(next)
+              if (choosing === 'compare') {
+                if (mode === 'summary') setMode('semantic')
+                setText(comparisonText)
+              }
               if (choosing === 'summary') {
                 setMode('summary')
                 setText(summaryText)

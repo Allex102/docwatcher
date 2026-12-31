@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from docwatcher.llm.provider import Generation
-from docwatcher.models import DocumentChunk, DocumentVersion
+from docwatcher.models import Document, DocumentChunk, DocumentVersion
 from docwatcher.schemas.auth import TokenPair
 from tests.support.jwt_api import headers
 from tests.support.rag_corpus import Corpus
@@ -265,3 +265,96 @@ async def test_whole_document_keeps_order_and_later_pages(corpus: Corpus, sharin
     assert citation["page_number"] == 3 and citation["quote"] == text
     prompt = json.loads(corpus.model.complete.await_args.args[0][1]["content"])
     assert [p["content"] for p in prompt["passages"]] == ["Отпуск на 37 календарных дней.", text]
+
+
+@pytest.mark.parametrize("summary", [False, True])
+async def test_chat_uses_selected_files_in_order(
+    corpus: Corpus, sharing: Sharing, summary: bool
+) -> None:
+    owner, _, policy, order = sharing
+    payload = {
+        "document_ids": [str(order), str(policy)],
+        "question": "Сопоставь сроки",
+        "summarize": summary,
+        "mode": "hybrid",
+        "rerank": True,
+        "agentic": True,
+    }
+    # The first response confuses the two numbers. Only verbatim excerpts can replace it.
+    corpus.model.complete.side_effect = [
+        Generation(
+            json.dumps(
+                {
+                    "has_conflict": False,
+                    "claims": [{"source": 1, "text": "37 дней", "quote": "147 дней"}],
+                }
+            ),
+            "stop",
+        ),
+        Generation('{"ids":[1,2],"has_conflict":false}', "stop"),
+    ]
+    reply = await corpus.api.post("chat/completions", headers=headers(owner), json=payload)
+    answer = reply.raise_for_status().json()
+    assert [s["document_id"] for s in answer["sources"]] == payload["document_ids"]
+    assert (
+        answer["answer"]
+        == "Резервные копии хранятся 147 дней. [1]\nОтпуск на 37 календарных дней. [2]"
+    )
+    first, second = [
+        json.loads(c.args[0][1]["content"]) for c in corpus.model.complete.await_args_list
+    ]
+    assert [p["document"] for p in first["passages"]] == [1, 2]
+    assert [p["document"] for p in second["sentences"]] == [1, 2]
+    assert "99 календарных" not in str(first) + str(second)
+    corpus.vector.search.assert_not_awaited()
+    corpus.ranker.rank.assert_not_awaited()
+
+
+async def test_attachment_access_and_history(corpus: Corpus, sharing: Sharing) -> None:
+    owner, viewer, policy, order = sharing
+    api, auth, guest = corpus.api, headers(owner), headers(viewer)
+    path = "chat/completions"
+    payload = {"document_ids": [str(policy), str(order)], "question": "Какой отпуск?"}
+    grants = [f"documents/{d}/acl/user/{viewer.user_id}" for d in (policy, order)]
+    assert (await api.put(grants[0], headers=auth)).status_code == 204
+    denied = await api.post(path, headers=guest, json=payload)
+    assert denied.status_code == 409 and denied.json()["code"] == "context_changed"
+    corpus.model.complete.assert_not_awaited()
+    assert (await api.put(grants[1], headers=auth)).status_code == 204
+    answer = await api.post(path, headers=guest, json=payload)
+    assert len(answer.raise_for_status().json()["sources"]) == 1
+    assert len((await api.get("chat/history", headers=guest)).json()) == 1
+
+    async def revoke(*args: object) -> Generation:
+        assert (await api.delete(grants[1], headers=auth)).status_code == 204
+        return corpus.model.complete.return_value
+
+    corpus.model.complete.side_effect = revoke
+    denied = await api.post(path, headers=guest, json=payload)
+    assert denied.status_code == 409 and denied.json()["code"] == "context_changed"
+    assert (await api.get("chat/history", headers=guest)).json() == []
+
+
+async def test_attachment_scoped_search_filters_other_readable_files(
+    corpus: Corpus, sharing: Sharing
+) -> None:
+    owner, _, policy, order = sharing
+    # Make the third file readable and ensure even a stray vector result is excluded.
+    async with corpus.factory.begin() as session:
+        chunk = await session.get(DocumentChunk, corpus.hits[2].id)
+        assert chunk
+        doc = await session.get(Document, chunk.document_id)
+        assert doc
+        doc.owner_id = owner.user_id
+    corpus.vector.search.return_value = [corpus.hits[2], corpus.hits[0]]
+    payload = {"question": "отпуск", "document_ids": [str(policy), str(order)]}
+    for filters in [{"mode": "semantic", "min_score": -1}, {"mode": "keyword", "page_from": 2}]:
+        reply = await corpus.api.post(
+            "chat/completions", headers=headers(owner), json={**payload, **filters}
+        )
+        assert reply.raise_for_status().json()["sources"][0]["document_id"] == str(policy)
+        prompt = json.loads(corpus.model.complete.await_args.args[0][1]["content"])
+        assert [p["content"] for p in prompt["passages"]] == ["Отпуск на 37 календарных дней."]
+    assert set(corpus.vector.search.await_args.args[2]) == {
+        h.payload.run_id for h in corpus.hits[:2]
+    }

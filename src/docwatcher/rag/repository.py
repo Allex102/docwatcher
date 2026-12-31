@@ -36,6 +36,7 @@ class RAGRepository:
         settings = self.settings
         if not settings.s3:
             raise SearchUnavailable
+        selected = filters.document_ids if isinstance(filters, Question) else None
         newer = aliased(DocumentVersion)
         scope = (
             ~select(newer.id)
@@ -52,6 +53,7 @@ class RAGRepository:
             .where(
                 readable(self.tenant, self.owner),
                 Document.id == filters.document_id if filters.document_id else true(),
+                Document.id.in_(selected) if selected else true(),
                 DocumentVersion.tenant_id == self.tenant,
                 DocumentVersion.status == VersionStatus.INDEXED,
                 DocumentVersion.filename == filters.filename if filters.filename else true(),
@@ -128,11 +130,11 @@ class RAGRepository:
     async def document_chunks(self, request: Question) -> list[Result]:
         """Bound the read before tokenization and retain the same ACL and run as search."""
         if not request.whole_document:
-            raise ValueError("Expected one full document")
+            raise ValueError("Expected whole documents")
         stmt = (
             self._chunks(request)
             .add_columns(DocumentVersion.chunk_count)
-            .order_by(DocumentChunk.chunk_index)
+            .order_by(Document.id, DocumentChunk.chunk_index)
             .limit(32)
         )
         results = []
@@ -144,6 +146,8 @@ class RAGRepository:
                 payload=Payload(run_id=run, version_id=version, content_hash=chunk.content_hash),
             )
             results.append(map_result(hit, name, chunk, count))
+        if ids := request.document_ids:
+            results.sort(key=lambda r: ids.index(r.passage.document_id))
         return results
 
     async def related(self, filters: Filters, anchor: Result) -> list[Result]:
@@ -338,7 +342,8 @@ class RAGRepository:
         return [map_history(turn) for turn in turns]
 
     async def save_turn(self, request: Question, results: list[Result], answer: Answer) -> UUID:
-        inherited: set[UUID] = set()
+        # Recheck access to every attachment even when only some were retrieved.
+        inherited: set[UUID] = set(request.document_ids or ())
         if request.reply_to:
             parent = await self.session.scalar(
                 self._visible_turns().where(ChatTurn.id == request.reply_to)

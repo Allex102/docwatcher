@@ -11,7 +11,7 @@ import {
   Users,
   UploadCloud,
 } from 'lucide-react'
-import { api, ApiError, cache, useData, type Schema } from './api'
+import { uploadDocument, api, ApiError, cache, useData, type Schema } from './api'
 import { Chat } from './Chat'
 import { Reader } from './Reader'
 import { CopyText, date, Feedback, FileName, Modal, useAction, useList } from './ui'
@@ -56,11 +56,7 @@ function Upload({ id }: { id?: string }) {
   const navigate = useNavigate()
   const [tooBig, setTooBig] = useState(false)
   const upload = useMutation({
-    mutationFn: (file: File) => {
-      const data = new FormData()
-      data.set('file', file)
-      return api<Version>(id ? '/documents/' + id + '/versions' : '/documents', 'POST', data)
-    },
+    mutationFn: (file: File) => uploadDocument(file, id),
     onSuccess: (v) => {
       void cache.invalidateQueries({
         predicate: (q) => String(q.queryKey[0]).startsWith('/documents'),

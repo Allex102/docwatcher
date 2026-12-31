@@ -9,7 +9,7 @@ from docwatcher.agents.enums import StopReason
 from docwatcher.agents.metrics import AgentRun
 from docwatcher.dto.rag import GeneratedAnswer, Neighbors, RAGRun, Result
 from docwatcher.dto.search import Answer, HistoryItem, Passage, Question, Search
-from docwatcher.exceptions import LLMUnavailable
+from docwatcher.exceptions import ContextChanged, LLMUnavailable
 from docwatcher.llm.progress import notify
 
 from .citations import abstain
@@ -72,6 +72,11 @@ class RAGUseCases:
         started = self.request_started if self.request_started is not None else perf_counter()
         timings: dict[str, float] = {}
         await self.retrieval.check_access("chat")
+        if request.document_ids:
+            # Don't answer a comparison silently missing an inaccessible or unindexed file.
+            available = await self.retrieval.catalog(request, None, versions=False)
+            if {doc for doc, *_ in available} != set(request.document_ids):
+                raise ContextChanged
         original = request
         if request.reply_to:
             notify("memory")
@@ -88,7 +93,12 @@ class RAGUseCases:
             with measure(timings, "document_ms"):
                 async with self.retrieval.transaction() as repo:
                     results = await repo.document_chunks(request)
-                if results and len(results) == results[0].chunk_count:
+                counts = {r.passage.document_id: r.chunk_count for r in results}
+                if (
+                    counts
+                    and len(results) == sum(counts.values())
+                    and (not request.document_ids or set(counts) == set(request.document_ids))
+                ):
                     prepared = await self.generator.prepare_document(
                         request.question, [r.passage for r in results], summarize=request.summarize
                     )

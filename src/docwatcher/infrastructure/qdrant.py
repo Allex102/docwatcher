@@ -6,7 +6,7 @@ from uuid import UUID
 import httpx
 from pydantic import TypeAdapter
 
-from docwatcher.dto.search import Filters, Hit
+from docwatcher.dto.search import Filters, Hit, Question
 from docwatcher.indexing.enums import EmbeddingVars
 from docwatcher.models import DocumentChunk, VectorJob
 
@@ -162,6 +162,10 @@ class Qdrant:
         ]
         if filters.document_id:
             conditions.append(match("document_id", filters.document_id))
+        elif isinstance(filters, Question) and filters.document_ids:
+            conditions.append(
+                {"key": "document_id", "match": {"any": list(map(str, filters.document_ids))}}
+            )
         if filters.format:
             conditions.append(match("metadata.format", filters.format))
         page_range = {}

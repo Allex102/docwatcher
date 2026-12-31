@@ -1475,6 +1475,11 @@ export interface components {
              */
             min_score?: number | null;
             /**
+             * Document Ids
+             * @description Ограничить чат выбранными документами. Вместо document_id.
+             */
+            document_ids?: string[] | null;
+            /**
              * Reply To
              * @description Продолжить свой доступный диалог с указанного ответа
              */
@@ -1495,7 +1500,7 @@ export interface components {
             ] | null;
             /**
              * Summarize
-             * @description Краткая выжимка выбранного документа целиком
+             * @description Краткая выжимка выбранных документов целиком
              * @default false
              */
             summarize: boolean;

@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Literal
 from uuid import UUID
 
 from docwatcher.dto.search import Answer, CitationIssue, Hit, Passage
@@ -34,4 +35,4 @@ class GeneratedAnswer:
     generation: Generation | None = None
     review_status: str | None = None
     tokens: TokenTotals = field(default_factory=TokenTotals)
-    retry_issue: CitationIssue | None = None
+    retry_issue: CitationIssue | Literal["numeric_mismatch"] | None = None

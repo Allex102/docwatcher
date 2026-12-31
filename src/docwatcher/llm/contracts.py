@@ -26,6 +26,10 @@ class SentenceSelection(BaseModel):
     ids: list[int] = Field(max_length=8)
 
 
+class MultiDocumentSelection(SentenceSelection):
+    has_conflict: bool
+
+
 class EvidenceSelection(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     keep: list[int] = Field(min_length=2, max_length=8)
