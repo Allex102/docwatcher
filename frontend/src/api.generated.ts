@@ -785,6 +785,11 @@ export interface components {
              */
             sources: components["schemas"]["Citation"][];
             /**
+             * Citation Issue
+             * @description Причина отклонения цитаты
+             */
+            citation_issue?: ("source_out_of_range" | "quote_not_found" | "embedded_reference" | "unsupported_conflict") | null;
+            /**
              * Reason
              * @description Причина отказа от ответа
              */
@@ -896,7 +901,7 @@ export interface components {
              * @default cosine
              * @enum {string}
              */
-            score_type: "cosine" | "keyword" | "rrf" | "rerank" | "adjacent";
+            score_type: "cosine" | "keyword" | "rrf" | "rerank" | "adjacent" | "document";
             /**
              * Score
              * @description Оценка релевантности фрагмента
@@ -1375,7 +1380,7 @@ export interface components {
              * @default cosine
              * @enum {string}
              */
-            score_type: "cosine" | "keyword" | "rrf" | "rerank" | "adjacent";
+            score_type: "cosine" | "keyword" | "rrf" | "rerank" | "adjacent" | "document";
             /**
              * Score
              * @description Оценка релевантности фрагмента
@@ -1488,6 +1493,12 @@ export interface components {
                 number,
                 number
             ] | null;
+            /**
+             * Summarize
+             * @description Краткая выжимка выбранного документа целиком
+             * @default false
+             */
+            summarize: boolean;
             /**
              * Extractive
              * @description Вернуть только дословные цитаты

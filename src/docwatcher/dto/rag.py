@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from uuid import UUID
 
-from docwatcher.dto.search import Answer, Hit, Passage
+from docwatcher.dto.search import Answer, CitationIssue, Hit, Passage
 from docwatcher.llm.provider import Generation, TokenTotals
 
 # Document, version, page and chunk index -> page offset and original text.
@@ -34,3 +34,4 @@ class GeneratedAnswer:
     generation: Generation | None = None
     review_status: str | None = None
     tokens: TokenTotals = field(default_factory=TokenTotals)
+    retry_issue: CitationIssue | None = None

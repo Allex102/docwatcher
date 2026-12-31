@@ -8,10 +8,11 @@ from docwatcher.dto.rag import GeneratedAnswer, Neighbors
 from docwatcher.dto.search import Answer, HistoryItem, Passage, QueryText
 from docwatcher.exceptions import LLMUnavailable
 from docwatcher.llm.contracts import Completion, EvidenceSelection
+from docwatcher.llm.progress import notify
 from docwatcher.llm.provider import LanguageModel, TokenTotals
 
 from .citations import abstain, validate_answer
-from .context import fit_context
+from .context import document_context, fit_context
 from .prompts import followup_messages, messages, selection_messages
 from .timing import measure
 
@@ -81,38 +82,73 @@ class Generator:
             return answer, "invalid_conflict"
         return checked, "filtered"
 
+    async def prepare_document(
+        self, question: str, passages: list[Passage], *, summarize: bool
+    ) -> list[Passage] | None:
+        """None denotes an oversized prompt. Never summarize a token-truncated prefix."""
+        context = document_context(passages)
+        if not context:
+            return []
+        try:
+            async with asyncio.timeout(self.timeout), self.slot:
+                prompt = messages(question, context, summarize=summarize)
+                return context if await self.model.count_tokens(prompt) <= self.budget else None
+        except TimeoutError as exc:
+            raise LLMUnavailable from exc
+
     async def generate(
         self,
         question: str,
         passages: list[Passage],
         *,
         extractive: bool = False,
+        prepared: list[Passage] | None = None,
+        summarize: bool = False,
         adjacent: Neighbors | None = None,
         timings: dict[str, float] | None = None,
     ) -> GeneratedAnswer:
         if not passages:
             return GeneratedAnswer(abstain("no_results"), [])
+        retry_issue = None
         review_status = None
         tokens = TokenTotals()
         try:
             async with asyncio.timeout(self.timeout), self.slot:
                 with measure(timings, "context_build_ms"):
-                    context = await fit_context(
-                        self.model, question, passages, self.budget, adjacent=adjacent
+                    context = (
+                        prepared
+                        if prepared is not None
+                        else await fit_context(
+                            self.model, question, passages, self.budget, adjacent=adjacent
+                        )
                     )
                 if not context:
                     return GeneratedAnswer(abstain("context_limit"), [])
+                prompt = messages(question, context, summarize=summarize)
                 with measure(timings, "llm_ms"):
-                    output = await self.model.complete(
-                        messages(question, context), Completion.model_json_schema()
-                    )
-                tokens.add(output.prompt_tokens, output.completion_tokens)
-                if output.finish_reason == "length":
-                    answer = abstain("generation_limit")
-                elif output.finish_reason != "stop":
-                    answer = abstain("invalid_response")
-                else:
-                    answer = validate_answer(output.content, context, extractive=extractive)
+                    for attempt in range(2):
+                        output = await self.model.complete(prompt, Completion.model_json_schema())
+                        tokens.add(output.prompt_tokens, output.completion_tokens)
+                        if output.finish_reason == "length":
+                            answer = abstain("generation_limit")
+                        elif output.finish_reason != "stop":
+                            answer = abstain("invalid_response")
+                        else:
+                            answer = validate_answer(output.content, context, extractive=extractive)
+                        if attempt or answer.reason != "invalid_citation":
+                            break
+                        # Retry within the original deadline, without replaying untrusted output.
+                        prompt = messages(question, context, summarize=summarize)
+                        prompt[0]["content"] += (
+                            "\nИсправь ссылки. Используй только номера source из passages. "
+                            "Для каждого факта скопируй короткую непрерывную цитату из content "
+                            "этого source без изменений и ссылок в скобках. Если доказательств "
+                            "нет, верни пустой claims. Один документ не образует конфликт."
+                        )
+                        if await self.model.count_tokens(prompt) > self.budget:
+                            break
+                        retry_issue = answer.citation_issue
+                        notify("retry")
                 if answer.has_conflict and len(answer.sources) > 2:
                     with measure(timings, "conflict_review_ms"):
                         answer, review_status = await self._review_conflict(
@@ -120,4 +156,4 @@ class Generator:
                         )
         except TimeoutError as exc:
             raise LLMUnavailable from exc
-        return GeneratedAnswer(answer, context, output, review_status, tokens)
+        return GeneratedAnswer(answer, context, output, review_status, tokens, retry_issue)

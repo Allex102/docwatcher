@@ -21,7 +21,7 @@ import { Orb } from './Orb'
 import { Reader } from './Reader'
 
 type Source = Schema['Citation'] | Schema['Passage']
-type Profile = 'semantic' | 'advanced' | 'agentic' | 'extractive'
+type Profile = 'semantic' | 'advanced' | 'agentic' | 'extractive' | 'summary'
 export function question(
   text: string,
   mode: Profile,
@@ -36,6 +36,7 @@ export function question(
     top_k: 5,
     rerank: hybrid,
     agentic,
+    summarize: mode === 'summary' && !compare_versions,
     extractive: mode === 'extractive',
     document_id,
     compare_versions,
@@ -53,8 +54,32 @@ function SourceView({ source, close }: { source: Source; close: () => void }) {
     </Modal>
   )
 }
+const refusals: Record<NonNullable<Schema['Answer']['reason']>, string> = {
+  no_results:
+    'Подходящих фрагментов не найдено. Уточните вопрос или проверьте, завершена ли индексация.',
+  context_limit:
+    'Текст не помещается в контекст модели. Задайте вопрос о конкретном разделе в обычном режиме.',
+  generation_limit: 'Ответ превысил лимит длины. Попробуйте запросить меньше пунктов.',
+  invalid_response: 'Модель вернула ответ в неверном формате. Попробуйте повторить запрос.',
+  insufficient_evidence:
+    'В найденных фрагментах нет подтверждения. Уточните вопрос или выберите другой документ.',
+  invalid_citation: 'Не удалось проверить цитаты в ответе. Попробуйте задать более узкий вопрос.',
+  numeric_mismatch:
+    'Числа, даты или единицы измерения в ответе не совпали с источником. Уточните нужный показатель.',
+}
+const citationIssues: Record<NonNullable<Schema['Answer']['citation_issue']>, string> = {
+  source_out_of_range: 'Модель сослалась на неизвестный фрагмент. Попробуйте уточнить вопрос.',
+  quote_not_found:
+    'Цитата модели не найдена в указанном фрагменте. Попробуйте запросить один факт.',
+  embedded_reference:
+    'В цитате есть ссылки, которые можно спутать с номерами источников. Попробуйте обычный режим.',
+  unsupported_conflict: 'Не удалось подтвердить противоречие цитатами из разных документов.',
+}
 export function Answer({ answer }: { answer: Schema['Answer'] }) {
   const [active, setActive] = useState<Source>()
+  const refusal = answer.citation_issue
+    ? citationIssues[answer.citation_issue]
+    : answer.reason && refusals[answer.reason]
   return (
     <article className="answer">
       <div className="bar">
@@ -62,26 +87,27 @@ export function Answer({ answer }: { answer: Schema['Answer'] }) {
           <BookOpenCheck />
           DocWatcher
         </strong>
-        <CopyText value={answer.answer} />
+        <CopyText value={refusal || answer.answer} />
       </div>
       {answer.has_conflict && (
         <p className="notice">В источниках есть противоречия. Проверьте обе версии.</p>
       )}
-      {answer.insufficient_context && (
-        <p className="notice">Недостаточно подтверждённых данных для ответа.</p>
+      {answer.insufficient_context ? (
+        <p className="notice">{refusal || answer.answer}</p>
+      ) : (
+        <div className="prose">
+          {answer.answer.split(/(\[\d+\])/g).map((part, i) => {
+            const source = i % 2 ? answer.sources[Number(part.slice(1, -1)) - 1] : null
+            return source ? (
+              <button key={i} className="cite" onClick={() => setActive(source)}>
+                {part}
+              </button>
+            ) : (
+              part
+            )
+          })}
+        </div>
       )}
-      <div className="prose">
-        {answer.answer.split(/(\[\d+\])/g).map((part, i) => {
-          const source = i % 2 ? answer.sources[Number(part.slice(1, -1)) - 1] : null
-          return source ? (
-            <button key={i} className="cite" onClick={() => setActive(source)}>
-              {part}
-            </button>
-          ) : (
-            part
-          )
-        })}
-      </div>
       {!!answer.sources.length && (
         <>
           <small>Источники · {answer.sources.length}</small>
@@ -120,20 +146,26 @@ function Picker({ select, close }: { select: (d: Schema['Summary']) => void; clo
     </Modal>
   )
 }
+const summaryText = 'Кратко изложи основные положения документа.'
 const ideas = [
-  { title: 'Сделать выжимку', text: 'Кратко изложи основные положения документа.', Icon: FileText },
+  { title: 'Сделать выжимку', text: summaryText, Icon: FileText, summary: true },
   {
     title: 'Найти различия',
-    text: 'Какие расхождения есть в документах по теме ',
+    text: 'В чём различаются требования к срокам и ответственным в документах?',
     Icon: Lightbulb,
   },
-  { title: 'Составить список', text: 'Перечисли ключевые требования к ', Icon: PenLine },
+  {
+    title: 'Составить список',
+    text: 'Перечисли ключевые требования, сроки и ответственных, указанных в документе.',
+    Icon: PenLine,
+  },
 ]
 type Turn = { id?: string; question: string; response: Schema['Answer'] }
 const stages: Record<string, string> = {
   memory: 'Уточняю вопрос по истории…',
   search: 'Ищу подтверждения в документах…',
   generation: 'Формирую ответ…',
+  retry: 'Повторно формирую ответ и проверяю цитаты…',
   validation: 'Проверяю источники и доступ…',
 }
 export function Conversation({ me }: { me: Schema['Profile'] }) {
@@ -168,7 +200,7 @@ export function Chat({
   const [text, setText] = useState('')
   const input = useRef<HTMLTextAreaElement>(null)
   const [picked, setPicked] = useState<Schema['Summary']>()
-  const [choosing, setChoosing] = useState(false)
+  const [choosing, setChoosing] = useState<'pick' | 'summary' | null>(null)
   const target = doc ?? picked
   const [turns, setTurns] = useState<Turn[]>(history)
   const [progress, setProgress] = useState('')
@@ -201,8 +233,12 @@ export function Chat({
       }
     },
     onSuccess: (reply, payload) => {
-      setTurns((prev) => [...prev, { question: payload.question, ...reply }])
+      setTurns((prev) => [
+        ...(payload.summarize ? [] : prev),
+        { question: payload.question, ...reply },
+      ])
       setText('')
+      if (payload.summarize) setMode('semantic')
       void cache.invalidateQueries({
         predicate: (q) => String(q.queryKey[0]).startsWith('/chat/history'),
       })
@@ -211,6 +247,7 @@ export function Chat({
   const initial = !doc && !turns.length && !ask.isPending
   function selectDoc(next?: Schema['Summary']) {
     setPicked(next)
+    if (!next && mode === 'summary') setMode('semantic')
     setTurns([])
     ask.reset()
   }
@@ -238,9 +275,11 @@ export function Chat({
         {!!turns.length && (
           <div className="bar hint">
             <small>
-              {turns.at(-1)?.id
-                ? 'Для уточнений учитываются до трёх последних вопросов и ответов.'
-                : 'Вопросы обрабатываются отдельно.'}
+              {mode === 'summary'
+                ? 'Выжимка начнёт новый диалог по документу.'
+                : turns.at(-1)?.id
+                  ? 'Для уточнений учитываются до трёх последних вопросов и ответов.'
+                  : 'Вопросы обрабатываются отдельно.'}
             </small>
             <button
               type="button"
@@ -259,7 +298,7 @@ export function Chat({
             if (text.trim() && !ask.isPending)
               ask.mutate({
                 ...question(text, mode, target?.id, compare),
-                reply_to: turns.at(-1)?.id,
+                reply_to: mode === 'summary' ? undefined : turns.at(-1)?.id,
               })
           }}
         >
@@ -284,7 +323,7 @@ export function Chat({
                 type="button"
                 className="plain pick"
                 disabled={ask.isPending}
-                onClick={() => (picked ? selectDoc() : setChoosing(true))}
+                onClick={() => (picked ? selectDoc() : setChoosing('pick'))}
               >
                 {picked ? <X /> : <Paperclip />}
                 <span>{picked?.title ?? 'Все документы'}</span>
@@ -294,8 +333,12 @@ export function Chat({
               aria-label="Режим ответа"
               value={mode}
               disabled={!!compare || ask.isPending}
-              onChange={(e) => setMode(e.target.value as Profile)}
+              onChange={(e) => {
+                setMode(e.target.value as Profile)
+                if (e.target.value === 'summary' && !text.trim()) setText(summaryText)
+              }}
             >
+              {target && !compare && <option value="summary">Выжимка</option>}
               <option value="semantic">Обычный RAG</option>
               <option value="advanced">Advanced RAG</option>
               <option value="agentic">Agentic RAG</option>
@@ -323,10 +366,17 @@ export function Chat({
         </form>
         {initial && (
           <div className="starters">
-            {ideas.map(({ title, text, Icon }) => (
+            {ideas.map(({ title, text, Icon, summary }) => (
               <button
                 key={title}
                 onClick={() => {
+                  if (summary) {
+                    if (!target) {
+                      setChoosing('summary')
+                      return
+                    }
+                    setMode('summary')
+                  } else if (mode === 'summary') setMode('semantic')
                   setText(text)
                   input.current?.focus()
                 }}
@@ -344,9 +394,13 @@ export function Chat({
           <Picker
             select={(d) => {
               selectDoc(d)
-              setChoosing(false)
+              if (choosing === 'summary') {
+                setMode('summary')
+                setText(summaryText)
+              }
+              setChoosing(null)
             }}
-            close={() => setChoosing(false)}
+            close={() => setChoosing(null)}
           />
         )}
       </div>

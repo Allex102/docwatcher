@@ -25,7 +25,7 @@ test('registration, new version, access settings, refresh and logout', async ({ 
   const response = page.waitForResponse((r) => r.url().endsWith('/chat/completions'))
   await page.getByLabel('Отправить').click()
   expect((await response).headers()['content-type']).toContain('application/x-ndjson')
-  await expect(page.getByText('Недостаточно подтверждённых данных для ответа.')).toBeVisible()
+  await expect(page.getByText(/Подходящих фрагментов не найдено/)).toBeVisible()
   await page.getByRole('link', { name: 'История' }).click()
   await page.getByRole('button', { name: /Нет источников/ }).click()
   await page.getByText('Продолжить диалог').click()
@@ -107,7 +107,21 @@ test('viewer opens exact second citation on mobile and desktop', async ({ page, 
     if (path === '/auth/me')
       return route.fulfill({ json: { role: 'viewer', email: 'alex@example.org', session_id: 's' } })
     if (path === '/chat/completions') {
-      calls.push(req.postDataJSON().mode)
+      const payload = req.postDataJSON()
+      if (payload.summarize) {
+        expect(payload.document_id).toBe('doc')
+        expect(payload.reply_to).toBeUndefined()
+        return route.fulfill({
+          json: {
+            answer: 'Общий отказ',
+            sources: [],
+            insufficient_context: true,
+            reason: 'invalid_citation',
+            citation_issue: 'quote_not_found',
+          },
+        })
+      }
+      calls.push(payload.mode)
       return route.fulfill({
         json: {
           answer: 'Отпуск составляет 28 дней. [2]',
@@ -115,6 +129,8 @@ test('viewer opens exact second citation on mobile and desktop', async ({ page, 
         },
       })
     }
+    if (path === '/documents' && !req.url().includes('folder_id'))
+      return route.fulfill({ json: [{ id: 'doc', title: 'отпуск.pdf' }] })
     if (path === '/documents/doc/versions/3/download')
       return route.fulfill({ body: pdf, contentType: 'application/octet-stream' })
     return route.fulfill({ json: [] })
@@ -129,6 +145,15 @@ test('viewer opens exact second citation on mobile and desktop', async ({ page, 
   await fits(page)
   await page.getByTitle('Тёмная тема').click()
   await page.setViewportSize({ width: 375, height: 790 })
+  await fits(page)
+  await page.getByText('Составить список').click()
+  await expect(page.getByLabel('Вопрос', { exact: true })).toHaveValue(/в документе\.$/)
+  await page.getByText('Сделать выжимку').click()
+  await page.getByRole('dialog').getByText('отпуск.pdf').click()
+  await expect(page.getByLabel('Режим ответа')).toHaveValue('summary')
+  await page.getByLabel('Отправить').click()
+  await expect(page.getByText(/Цитата модели не найдена/)).toBeVisible()
+  await expect(page.getByText('Общий отказ')).toHaveCount(0)
   await fits(page)
   await page.getByLabel('Режим ответа').selectOption('advanced')
   await page.getByLabel('Вопрос', { exact: true }).fill('Сколько дней?')

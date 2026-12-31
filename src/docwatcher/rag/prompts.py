@@ -69,7 +69,7 @@ def selection_messages(question: str, sources: list[Citation]) -> Messages:
     )
 
 
-def messages(question: str, passages: list[Passage]) -> Messages:
+def messages(question: str, passages: list[Passage], *, summarize: bool = False) -> Messages:
     documents = {doc: i for i, doc in enumerate(dict.fromkeys(p.document_id for p in passages), 1)}
     comparison = len({(p.document_id, p.version) for p in passages}) > len(documents)
     data: dict[str, object] = {
@@ -84,6 +84,14 @@ def messages(question: str, passages: list[Passage]) -> Messages:
             for i, p in enumerate(passages, 1)
         ],
     }
+    if summarize:
+        return _messages(
+            Prompt.SYSTEM + "\nСоставь краткую выжимку всего документа. Выдели до четырёх "
+            "основных положений, включая цель, ответственных и сроки, если они указаны. "
+            "На каждое положение дай отдельный claim с одной короткой дословной цитатой. "
+            "Не придумывай требований и не сопоставляй документ с другими.",
+            data,
+        )
     if comparison:
         return _messages(
             Prompt.SYSTEM + "\nСравни редакции по полю version. Приведи факт с цитатой "

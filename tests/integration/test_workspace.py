@@ -1,10 +1,11 @@
 import json
 import os
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
 from docwatcher.llm.provider import Generation
+from docwatcher.models import DocumentChunk, DocumentVersion
 from docwatcher.schemas.auth import TokenPair
 from tests.support.jwt_api import headers
 from tests.support.rag_corpus import Corpus
@@ -151,3 +152,116 @@ async def test_history_window_and_branching(corpus: Corpus) -> None:
     bad = await api.post("chat/completions", json={"question": "уточнение", "reply_to": branch})
     assert bad.status_code == 503
     assert len((await api.get("chat/history")).json()) == 6
+
+
+async def test_selected_document_bypasses_ranking_and_checks_acl(
+    corpus: Corpus, sharing: Sharing
+) -> None:
+    owner, viewer, policy, _ = sharing
+    grant = f"documents/{policy}/acl/user/{viewer.user_id}"
+    auth, guest = headers(owner), headers(viewer)
+    path = "chat/completions"
+    payload = {"question": "Перечисли ключевые требования к", "document_id": str(policy)}
+    assert (await corpus.api.put(grant, headers=auth)).status_code == 204
+    response = await corpus.api.post(
+        path, headers=guest, json={**payload, "agentic": True, "mode": "hybrid", "rerank": True}
+    )
+    answer = response.raise_for_status().json()
+    assert answer["sources"][0]["score_type"] == "document"
+    assert answer["sources"][0]["document_id"] == str(policy)
+    summary = {**payload, "question": "Кратко изложи основные положения.", "summarize": True}
+    response = await corpus.api.post(path, headers=guest, json=summary)
+    assert response.raise_for_status().json()["sources"]
+    assert "выжимку" in corpus.model.complete.call_args.args[0][0]["content"]
+    corpus.vector.search.assert_not_awaited()
+    corpus.ranker.rank.assert_not_awaited()
+    assert (await corpus.api.delete(grant, headers=auth)).status_code == 204
+    assert (await corpus.api.get("chat/history", headers=guest)).json() == []
+    refused = await corpus.api.post(path, headers=guest, json=summary)
+    assert refused.raise_for_status().json()["reason"] == "no_results"
+    assert corpus.model.complete.await_count == 2
+
+
+async def test_oversize_document_searches_but_never_summarizes_a_prefix(
+    corpus: Corpus, sharing: Sharing
+) -> None:
+    owner, _, policy, _ = sharing
+    data = {"question": "Какие правила?", "document_id": str(policy)}
+    corpus.model.count_tokens.return_value = 10**8
+    corpus.vector.search.return_value = []
+    path = "chat/completions"
+    res = await corpus.api.post(path, headers=headers(owner), json={**data, "summarize": True})
+    assert res.raise_for_status().json()["reason"] == "context_limit"
+    corpus.vector.search.assert_not_awaited()
+    res = await corpus.api.post(path, headers=headers(owner), json=data)
+    assert res.raise_for_status().json()["reason"] == "no_results"
+    corpus.vector.search.assert_awaited_once()
+    corpus.model.complete.assert_not_awaited()
+
+
+async def test_selected_document_revoked_on_citation_retry(
+    corpus: Corpus, sharing: Sharing
+) -> None:
+    owner, viewer, policy, _ = sharing
+    grant = f"documents/{policy}/acl/user/{viewer.user_id}"
+    auth, guest = headers(owner), headers(viewer)
+    assert (await corpus.api.put(grant, headers=auth)).status_code == 204
+
+    async def revoke_on_retry(*args: object) -> Generation:
+        if corpus.model.complete.await_count == 1:
+            return Generation(
+                '{"claims":[{"source":1,"text":"Ответ","quote":"Ошибка"}],"has_conflict":false}',
+                "stop",
+            )
+        assert (await corpus.api.delete(grant, headers=auth)).status_code == 204
+        return corpus.model.complete.return_value
+
+    corpus.model.complete.side_effect = revoke_on_retry
+    response = await corpus.api.post(
+        "chat/completions",
+        headers={**guest, "Accept": "application/x-ndjson"},
+        json={"question": "Краткое содержание", "document_id": str(policy), "summarize": True},
+    )
+    *progress, final = [json.loads(line) for line in response.text.splitlines()]
+    assert [p["stage"] for p in progress] == ["search", "generation", "retry", "validation"]
+    assert final["type"] == "error" and final["code"] == "context_changed"
+    assert "37 календарных" not in response.text and "Ошибка" not in response.text
+    assert (await corpus.api.get("chat/history", headers=guest)).json() == []
+
+
+async def test_whole_document_keeps_order_and_later_pages(corpus: Corpus, sharing: Sharing) -> None:
+    owner, _, policy, _ = sharing
+    text = "Перед отпуском подайте заявление."
+    async with corpus.factory.begin() as session:
+        first = await session.get(DocumentChunk, corpus.hits[0].id)
+        version = await session.get(DocumentVersion, corpus.hits[0].payload.version_id)
+        assert version and first and first.document_id == policy
+        version.chunk_count = 2
+        session.add(
+            DocumentChunk(
+                id=uuid4(),
+                tenant_id=first.tenant_id,
+                document_id=policy,
+                version=1,
+                chunk_index=1,
+                page_number=3,
+                start_offset=0,
+                end_offset=len(text),
+                content=text,
+                content_hash="second",
+                attributes={"format": "pdf"},
+            )
+        )
+    corpus.model.complete.return_value = Generation(
+        json.dumps({"claims": [{"source": 2, "quote": text, "text": text}], "has_conflict": False}),
+        "stop",
+    )
+    response = await corpus.api.post(
+        "chat/completions",
+        headers=headers(owner),
+        json={"question": "Что необходимо сделать?", "document_id": str(policy), "top_k": 1},
+    )
+    (citation,) = response.raise_for_status().json()["sources"]
+    assert citation["page_number"] == 3 and citation["quote"] == text
+    prompt = json.loads(corpus.model.complete.await_args.args[0][1]["content"])
+    assert [p["content"] for p in prompt["passages"]] == ["Отпуск на 37 календарных дней.", text]

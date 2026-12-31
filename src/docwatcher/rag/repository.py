@@ -125,6 +125,27 @@ class RAGRepository:
         )
         return list((await self.session.execute(stmt)).tuples())
 
+    async def document_chunks(self, request: Question) -> list[Result]:
+        """Bound the read before tokenization and retain the same ACL and run as search."""
+        if not request.whole_document:
+            raise ValueError("Expected one full document")
+        stmt = (
+            self._chunks(request)
+            .add_columns(DocumentVersion.chunk_count)
+            .order_by(DocumentChunk.chunk_index)
+            .limit(32)
+        )
+        results = []
+        for run, version, name, chunk, count in await self.session.execute(stmt):
+            hit = Hit(
+                id=chunk.id,
+                score=0,
+                score_type="document",
+                payload=Payload(run_id=run, version_id=version, content_hash=chunk.content_hash),
+            )
+            results.append(map_result(hit, name, chunk, count))
+        return results
+
     async def related(self, filters: Filters, anchor: Result) -> list[Result]:
         p = anchor.passage
         stmt = (
