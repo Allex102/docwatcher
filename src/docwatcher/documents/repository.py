@@ -41,15 +41,28 @@ class DocumentRepository:
             raise DocumentNotFound
         return doc
 
-    async def list_documents(self, limit: int, offset: int) -> list[Document]:
+    async def list_documents(
+        self, limit: int, offset: int
+    ) -> list[tuple[Document, DocumentVersion | None]]:
+        latest_id = (
+            select(DocumentVersion.id)
+            .where(
+                DocumentVersion.tenant_id == self.tenant, DocumentVersion.document_id == Document.id
+            )
+            .order_by(DocumentVersion.version.desc())
+            .limit(1)
+            .correlate(Document)
+            .scalar_subquery()
+        )
         query = (
-            select(Document)
+            select(Document, DocumentVersion)
+            .outerjoin(DocumentVersion, DocumentVersion.id == latest_id)
             .where(readable(self.tenant, self.owner))
             .order_by(Document.created_at.desc(), Document.id)
             .limit(limit)
             .offset(offset)
         )
-        return list(await self.session.scalars(query))
+        return [(doc, version) for doc, version in await self.session.execute(query)]
 
     def _versions(self, doc: Document) -> Select[tuple[DocumentVersion]]:
         return (

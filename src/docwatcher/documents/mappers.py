@@ -16,11 +16,14 @@ def version_data(version: DocumentVersion) -> VersionData:
     )
 
 
-def summary(doc: Document) -> DocumentSummary:
-    return DocumentSummary(doc.id, doc.owner_id, doc.title, doc.created_at)
+def summary(doc: Document, latest: DocumentVersion | None) -> DocumentSummary:
+    return DocumentSummary(
+        doc.id, doc.owner_id, doc.title, doc.created_at, version_data(latest) if latest else None
+    )
 
 
 def details(doc: Document, versions: list[DocumentVersion]) -> DocumentDetails:
+    items = [version_data(v) for v in versions]
     return DocumentDetails(
-        doc.id, doc.owner_id, doc.title, doc.created_at, [version_data(v) for v in versions]
+        doc.id, doc.owner_id, doc.title, doc.created_at, items[0] if items else None, items
     )

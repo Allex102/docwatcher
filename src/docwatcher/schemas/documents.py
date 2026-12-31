@@ -26,6 +26,7 @@ class Summary(BaseModel):
     owner_id: UUID
     title: str
     created_at: datetime
+    latest_version: Version | None
 
 
 class Details(Summary):

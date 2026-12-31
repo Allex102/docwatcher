@@ -170,6 +170,21 @@ services:
       - --jinja
       - --metrics
 
+  frontend:
+    build: ./frontend
+    image: docwatcher-frontend:dev
+    pull_policy: never
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-5173}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-Y", "off", "-qO-", "http://127.0.0.1:8080/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   backend:
     image: docwatcher-backend:dev
     pull_policy: never

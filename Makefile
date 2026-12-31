@@ -1,6 +1,6 @@
 .PHONY: monitoring test-monitoring all build-all test-all build up stop down logs migrate makemigration test test-auth test-integration test-ingestion vectors rag test-vectors test-rag test-rag-quality advanced test-advanced test-agent test-reranker test-retrieval-quality lint format shell db hooks-install hooks
 
-.PHONY: test-evaluation release release-all check-release
+.PHONY: frontend test-frontend test-frontend-e2e frontend-types test-evaluation release release-all check-release
 
 RELEASE_COMPOSE = docker compose -f docker-compose.yml -f docker-compose.release.yml
 EVALUATION_PROFILE ?= semantic
@@ -63,7 +63,21 @@ advanced: build-all
 build-all:
 	docker compose --profile vectors --profile rag --profile advanced up --build --wait
 
-test-all:
+frontend:
+	docker compose up --build --wait frontend
+
+test-frontend:
+	docker compose build frontend
+	docker compose run --rm --no-deps -T frontend nginx -t
+
+test-frontend-e2e:
+	npm --prefix frontend run e2e
+
+frontend-types:
+	uv run --locked python -c 'from docwatcher.main import app; import json; print(json.dumps(app.openapi()))' > frontend/openapi.json
+	npm --prefix frontend run generate
+
+test-all: test-frontend
 	docker compose exec -T backend alembic current --check-heads
 	docker compose exec -T backend alembic check
 	docker compose exec -T -e API_PORT=8000 -e APP_ENV=testing \
@@ -107,6 +121,8 @@ release-all:
 	$(MAKE) check-release
 
 check-release:
+	$(RELEASE_COMPOSE) exec -T frontend nginx -t
+	$(RELEASE_COMPOSE) exec -T frontend wget -Y off -qO /dev/null http://127.0.0.1:8080/documents
 	$(RELEASE_COMPOSE) exec -T backend alembic current --check-heads
 	$(RELEASE_COMPOSE) exec -T backend alembic check
 	$(RELEASE_COMPOSE) exec -T backend python - < scripts/check_release.py

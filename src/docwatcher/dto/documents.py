@@ -31,6 +31,7 @@ class DocumentSummary:
     owner_id: UUID
     title: str
     created_at: datetime
+    latest_version: VersionData | None
 
 
 @dataclass(frozen=True, slots=True)

@@ -157,13 +157,17 @@ async def test_documents(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) ->
     assert data["content_hash"] == sha256(b"hello").hexdigest()
     assert data["status"] == "uploaded" and "object_key" not in data
     url = path + "/" + data["document_id"]
-    assert (await client.get(path)).json()[0]["id"] == data["document_id"]
+    (listed,) = (await client.get(path)).json()
+    assert listed["id"] == data["document_id"]
+    assert listed["latest_version"] == data
     assert (await client.get(url, headers=scenario.other_headers)).status_code == 404
     assert (await client.delete(url, headers=scenario.other_headers)).status_code == 404
     results = await asyncio.gather(
         *(client.post(url + "/versions", files=files) for _ in range(10))
     )
     assert all(r.status_code == 201 for r in results)
+    (listed,) = (await client.get(path)).json()
+    assert listed["latest_version"]["version"] == 11
     assert sorted(r.json()["version"] for r in results) == list(range(2, 12))
     assert [v["version"] for v in (await client.get(url)).json()["versions"]] == list(
         range(11, 0, -1)

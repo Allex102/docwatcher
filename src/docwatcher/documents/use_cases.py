@@ -100,7 +100,9 @@ class DocumentUseCases:
     async def list_documents(self, limit: int, offset: int) -> list[DocumentSummary]:
         async with self.access.transaction() as scope:
             repo = scope.documents
-            return [summary(doc) for doc in await repo.list_documents(limit, offset)]
+            return [
+                summary(doc, latest) for doc, latest in await repo.list_documents(limit, offset)
+            ]
 
     async def details(self, doc_id: UUID) -> DocumentDetails:
         async with self.access.transaction() as scope:
